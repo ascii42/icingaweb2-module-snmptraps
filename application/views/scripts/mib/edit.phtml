@@ -1,0 +1,22 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= sprintf($this->translate('Edit MIB: %s'), $this->escape($this->mib['filename'])) ?></h2>
+<a href="<?= $this->href('snmptraps/mib') ?>">&larr; <?= $this->translate('Back') ?></a>
+
+<p class="description"><?= $this->translate('File:') ?> <code><?= $this->escape($this->filePath) ?></code></p>
+
+<form method="post" action="<?= $this->href('snmptraps/mib/edit', ['id' => $this->mib['id']]) ?>"
+      class="icinga-form icinga-controls">
+  <div class="control-group">
+    <label><?= $this->translate('MIB Content') ?></label>
+    <textarea name="content" rows="30" style="font-family:monospace;font-size:0.85em;width:100%"><?=
+      $this->escape($this->content)
+    ?></textarea>
+  </div>
+  <div class="control-group form-controls">
+    <button type="submit" class="btn-primary"><?= $this->translate('Save') ?></button>
+    <a href="<?= $this->href('snmptraps/mib') ?>" class="link-button"><?= $this->translate('Cancel') ?></a>
+  </div>
+</form>
+</div>

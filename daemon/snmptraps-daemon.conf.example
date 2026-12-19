@@ -1,0 +1,63 @@
+; snmptraps-daemon configuration
+; Copy to /etc/icingaweb2/modules/snmptraps/daemon.conf and adjust.
+
+[daemon]
+; IP address to listen on (0.0.0.0 = all interfaces)
+listen_address = 0.0.0.0
+
+; UDP port for SNMP traps (default 162 — requires root or CAP_NET_BIND_SERVICE)
+listen_port = 162
+
+; Enable IPv6 listener in addition to IPv4
+listen_ipv6 = 0
+
+; Run as this user/group after binding the port (must already exist)
+user = icinga
+group = icinga
+
+; PID file
+pid_file = /var/run/snmptraps-daemon.pid
+
+; Log file (leave empty to log to stdout/systemd journal)
+log_file = /var/log/icingaweb2/snmptraps-daemon.log
+
+; Log level: DEBUG | INFO | WARNING | ERROR | CRITICAL
+log_level = INFO
+
+; Directory where uploaded MIB files are stored
+mib_dir = /etc/icingaweb2/modules/snmptraps/mibs
+
+; Number of parallel write worker threads
+worker_threads = 4
+
+; How often (seconds) to reload filter rules from the database
+filter_reload_interval = 60
+
+; Resolve source IP addresses to hostnames (adds latency per trap)
+resolve_hostnames = 0
+
+[database]
+; Database type: mysql | pgsql
+type = mysql
+
+host = localhost
+port = 3306
+dbname = icingaweb2
+username = icingaweb2
+password = secret
+
+; Optional: use Unix socket instead of TCP (MySQL only)
+; socket = /var/run/mysqld/mysqld.sock
+
+[snmpv3]
+; SNMPv3 user definitions.
+; Format:  username = authproto:authkey:privproto:privkey
+;          username = noauth
+;
+; Supported auth protocols:  md5 | sha | sha256
+; Supported priv protocols:  des | aes | aes256
+;
+; Examples:
+; snmpmonitor     = sha:MyAuthPass123:aes:MyPrivPass456
+; readonly_nopriv = sha:MyAuthPass789
+; unauthenticated = noauth

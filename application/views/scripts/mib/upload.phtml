@@ -1,0 +1,96 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->translate('Upload MIB File') ?></h2>
+<a href="<?= $this->href('snmptraps/mib') ?>">&larr; <?= $this->translate('Back') ?></a>
+
+<?php if (!empty($this->error)): ?>
+<div class="error"><?= $this->escape($this->error) ?></div>
+<?php endif ?>
+
+<form method="post" action="<?= $this->href('snmptraps/mib/upload') ?>" enctype="multipart/form-data"
+      class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('MIB File') ?> *</label></div>
+    <input type="file" name="mibfile" accept=".mib,.txt,.my,.conf" required>
+    <p class="description">
+      <?= $this->translate('Standard ASN.1 MIB file (.mib, .txt) or snmptt.conf file. After upload you can review and import the detected trap definitions as OID overrides.') ?>
+    </p>
+  </div>
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Upload &amp; Review') ?></button>
+    <a href="<?= $this->href('snmptraps/mib') ?>" class="link-button"><?= $this->translate('Cancel') ?></a>
+  </div>
+</form>
+
+<hr>
+
+<h2><?= $this->translate('Download MIB from URL') ?></h2>
+<p class="description">
+  <?= $this->translate('Fetch a MIB file directly from a URL. Use this for vendor MIBs not included in the standard set. The file is downloaded server-side and auto-indexed immediately.') ?>
+</p>
+
+<form method="post" action="<?= $this->href('snmptraps/mib/upload') ?>" class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('MIB URL') ?></label></div>
+    <input type="url" name="mib_url" style="width:100%;max-width:600px"
+           placeholder="https://example.com/vendor/VENDOR-MIB.mib">
+  </div>
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Download &amp; Import') ?></button>
+  </div>
+</form>
+
+<h3><?= $this->translate('Common Vendor MIB Sources') ?></h3>
+<p class="description">
+  <?= $this->translate('These are reference links to vendor MIB repositories. Download the ZIP/archive, extract the relevant .mib files, and upload them above.') ?>
+</p>
+<table class="common-table">
+  <thead>
+    <tr>
+      <th><?= $this->translate('Vendor') ?></th>
+      <th><?= $this->translate('MIB Repository') ?></th>
+      <th><?= $this->translate('Notes') ?></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Fortinet</strong></td>
+      <td><a href="https://support.fortinet.com/Download/BulkDownload.aspx" target="_blank" rel="noopener">support.fortinet.com</a></td>
+      <td><?= $this->translate('Login required · Download "MIBS" package for your FortiOS version') ?></td>
+    </tr>
+    <tr>
+      <td><strong>Cisco</strong></td>
+      <td><a href="https://github.com/cisco/cisco-mibs" target="_blank" rel="noopener">github.com/cisco/cisco-mibs</a></td>
+      <td><?= $this->translate('IOS/NX-OS/ASA — clone repo or download individual files') ?></td>
+    </tr>
+    <tr>
+      <td><strong>Juniper</strong></td>
+      <td><a href="https://www.juniper.net/documentation/software/junos/junos-mibs.zip" target="_blank" rel="noopener">juniper.net/documentation/software</a></td>
+      <td><?= $this->translate('Direct ZIP download, no login required') ?></td>
+    </tr>
+    <tr>
+      <td><strong>APC / Schneider</strong></td>
+      <td><a href="https://www.apc.com/shop/us/en/products/PowerNet-MIB/P-SFPMIB" target="_blank" rel="noopener">apc.com</a></td>
+      <td><?= $this->translate('PowerNet-MIB — covers UPS, PDU, cooling') ?></td>
+    </tr>
+    <tr>
+      <td><strong>Palo Alto</strong></td>
+      <td><a href="https://docs.paloaltonetworks.com" target="_blank" rel="noopener">docs.paloaltonetworks.com</a></td>
+      <td><?= $this->translate('Search "SNMP MIB files" in the tech docs') ?></td>
+    </tr>
+    <tr>
+      <td><strong>HPE / Aruba</strong></td>
+      <td><a href="https://github.com/netdisco/netdisco-mibs" target="_blank" rel="noopener">github.com/netdisco/netdisco-mibs</a></td>
+      <td><?= $this->translate('Community-maintained collection covering 100+ vendors') ?></td>
+    </tr>
+    <tr>
+      <td><strong>Net-SNMP standard</strong></td>
+      <td><a href="https://github.com/net-snmp/net-snmp/tree/master/mibs" target="_blank" rel="noopener">github.com/net-snmp/net-snmp</a></td>
+      <td><?= $this->translate('Standard RFC MIBs — IF-MIB, IP-MIB, HOST-RESOURCES-MIB, etc.') ?></td>
+    </tr>
+  </tbody>
+</table>
+</div>

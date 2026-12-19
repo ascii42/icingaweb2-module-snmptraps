@@ -1,0 +1,242 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->title ?></h2>
+<a href="<?= $this->href('snmptraps/mib') ?>">&larr; <?= $this->translate('Back') ?></a>
+
+<?php
+$ov = $this->existing;
+$isEdit = $ov !== null;
+$formAction = $isEdit
+  ? $this->href('snmptraps/mib/override', ['oid' => $ov['oid']])
+  : $this->href('snmptraps/mib/override');
+$sevOptions = ['debug','info','notice','warning','error','critical','alert','emergency','unknown'];
+$opsMap = [
+  'eq'         => '= (equals)',
+  'ne'         => '≠ (not equals)',
+  'contains'   => 'contains',
+  'startswith' => 'starts with',
+  'endswith'   => 'ends with',
+  'regex'      => 'matches regex',
+  'gte'        => '>= (greater or equal)',
+  'gt'         => '> (greater than)',
+  'lte'        => '<= (less or equal)',
+  'lt'         => '< (less than)',
+];
+$sevRules = $ov['severity_rules'] ?? [];
+?>
+
+<form method="post" action="<?= $formAction ?>" class="icinga-form icinga-controls" id="override-form">
+  <input type="hidden" name="severity_rules_json" id="svr-json">
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('OID') ?> *</label></div>
+    <input type="text" name="oid" required placeholder="1.3.6.1.4.1.9.9.187.0.1"
+           value="<?= $this->escape($ov['oid'] ?? '') ?>"
+           <?= $isEdit ? 'readonly' : '' ?>>
+    <p class="description"><?= $this->translate('Numeric OID (dotted decimal). Cannot be changed after creation.') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Display Name') ?></label></div>
+    <input type="text" name="display_name"
+           value="<?= $this->escape($ov['display_name'] ?? '') ?>"
+           placeholder="<?= $this->translate('e.g. cpuHighUtilization') ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Static Severity') ?></label></div>
+    <select name="severity">
+      <option value=""><?= $this->translate('— use value rules below —') ?></option>
+      <?php foreach ($sevOptions as $sev): ?>
+      <option value="<?= $sev ?>" <?= (($ov['severity'] ?? '') === $sev) ? 'selected' : '' ?>>
+        <?= strtoupper($sev) ?>
+      </option>
+      <?php endforeach ?>
+    </select>
+    <p class="description"><?= $this->translate('Applied when no value rule matches. Leave empty if you define rules below.') ?></p>
+  </div>
+
+  <h3 style="margin-top:20px"><?= $this->translate('Value-based Severity Rules') ?></h3>
+  <p class="description" style="margin-top:0">
+    <?= $this->translate('Rules are checked top-to-bottom; first match sets the severity. Each rule can have multiple conditions combined with AND or OR. A rule with no conditions is an unconditional default.') ?>
+  </p>
+
+  <div id="svr-rules"></div>
+  <button type="button" class="link-button" id="svr-add-rule" style="margin-bottom:12px">
+    + <?= $this->translate('Add Severity Rule') ?>
+  </button>
+
+  <div class="control-group" style="margin-top:16px">
+    <div class="control-label-group"><label><?= $this->translate('Message Template') ?></label></div>
+    <textarea name="message_template" rows="4"
+              placeholder="<?= $this->escape($this->translate('e.g. CPU on {host_name}: $1%')) ?>"><?= $this->escape($ov['message_template'] ?? '') ?></textarea>
+    <p class="description">
+      <code>{host_name}</code>, <code>{host_address}</code>, <code>{trap_oid}</code>,
+      <code>{trap_name}</code>, <code>{severity}</code>, <code>{community}</code>,
+      <code>{varbind[&lt;oid&gt;]}</code>, <code>$1</code>…<code>$N</code> (positional), <code>$*</code> (all).
+    </p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Description') ?></label></div>
+    <textarea name="description" rows="2"><?= $this->escape($ov['description'] ?? '') ?></textarea>
+  </div>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Save Override') ?></button>
+    <a href="<?= $this->href('snmptraps/mib') ?>" class="link-button"><?= $this->translate('Cancel') ?></a>
+  </div>
+</form>
+
+<style>
+.svr-rule-block {
+  border: 1px solid #3a3a3a;
+  border-radius: 4px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  background: rgba(255,255,255,0.03);
+}
+.svr-rule-header {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.svr-cond-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+.svr-cond-row input[type=text] { flex: 1; min-width: 120px; }
+.svr-cond-row select { min-width: 100px; }
+.svr-badge-and  { background: #2255aa; color:#fff; border-radius:3px; padding:1px 5px; font-size:.8em; }
+.svr-badge-or   { background: #aa7722; color:#fff; border-radius:3px; padding:1px 5px; font-size:.8em; }
+</style>
+
+<script>
+const sevOptions = <?= json_encode($sevOptions) ?>;
+const opsMap     = <?= json_encode($opsMap) ?>;
+const initRules  = <?= json_encode($sevRules) ?>;
+
+function sevSelect(selected) {
+  return '<select data-sev>' +
+    sevOptions.map(s => `<option value="${s}"${s === selected ? ' selected' : ''}>${s.toUpperCase()}</option>`).join('') +
+  '</select>';
+}
+function opSelect(selected) {
+  return '<select data-op>' +
+    Object.entries(opsMap).map(([v,l]) =>
+      `<option value="${v}"${v === selected ? ' selected' : ''}>${l}</option>`).join('') +
+  '</select>';
+}
+
+function makeCondRow(field, op, value) {
+  field = field || '';
+  op    = op    || 'eq';
+  value = value !== undefined ? value : '';
+  const div = document.createElement('div');
+  div.className = 'svr-cond-row';
+  div.setAttribute('data-cond', '');
+  div.innerHTML =
+    `<input type="text" data-field placeholder="<?= addslashes($this->translate('Varbind OID or $1, $2…')) ?>"
+            value="${field.replace(/"/g,'&quot;')}" style="flex:2;min-width:200px;">` +
+    opSelect(op) +
+    `<input type="text" data-value placeholder="<?= addslashes($this->translate('value')) ?>"
+            value="${value.replace(/"/g,'&quot;')}" style="min-width:80px;max-width:140px;">` +
+    `<button type="button" class="btn-link btn-remove svr-cond-remove" title="Remove condition">✕</button>`;
+  div.querySelector('.svr-cond-remove').addEventListener('click', function() {
+    div.remove();
+  });
+  return div;
+}
+
+function makeRuleBlock(sev, logic, conditions) {
+  sev        = sev        || '';
+  logic      = logic      || 'AND';
+  conditions = conditions || [];
+
+  const block = document.createElement('div');
+  block.className = 'svr-rule-block';
+  block.setAttribute('data-rule', '');
+
+  const header = document.createElement('div');
+  header.className = 'svr-rule-header';
+  header.innerHTML =
+    `<strong><?= $this->translate('If') ?></strong>` +
+    `<select data-logic style="min-width:160px;">
+       <option value="AND"${logic==='AND'?' selected':''}><?= $this->translate('All conditions (AND)') ?></option>
+       <option value="OR"${logic==='OR'?' selected':''}><?= $this->translate('Any condition (OR)') ?></option>
+       <option value="NONE"${conditions.length===0?' selected':''}><?= $this->translate('Default (no conditions)') ?></option>
+     </select>` +
+    `<strong><?= $this->translate('→ Severity:') ?></strong>` +
+    sevSelect(sev) +
+    `<button type="button" class="btn-link btn-remove svr-rule-remove"><?= $this->translate('Remove Rule') ?></button>`;
+
+  const condsDiv = document.createElement('div');
+  condsDiv.setAttribute('data-conds', '');
+
+  const addCondBtn = document.createElement('button');
+  addCondBtn.type = 'button';
+  addCondBtn.className = 'link-button';
+  addCondBtn.style.marginTop = '4px';
+  addCondBtn.textContent = '+ <?= $this->translate('Add Condition') ?>';
+
+  conditions.forEach(c => condsDiv.appendChild(makeCondRow(c.field, c.op, c.value)));
+
+  // Show/hide condition rows based on logic choice
+  function syncCondVisibility() {
+    const sel = header.querySelector('[data-logic]');
+    const isNone = sel.value === 'NONE';
+    condsDiv.style.display  = isNone ? 'none' : '';
+    addCondBtn.style.display = isNone ? 'none' : '';
+  }
+  header.querySelector('[data-logic]').addEventListener('change', syncCondVisibility);
+  syncCondVisibility();
+
+  header.querySelector('.svr-rule-remove').addEventListener('click', () => block.remove());
+  addCondBtn.addEventListener('click', () => condsDiv.appendChild(makeCondRow('', 'eq', '')));
+
+  block.appendChild(header);
+  block.appendChild(condsDiv);
+  block.appendChild(addCondBtn);
+  return block;
+}
+
+// Render existing rules
+const container = document.getElementById('svr-rules');
+initRules.forEach(r => {
+  const logic = (r.conditions && r.conditions.length > 0) ? (r.logic || 'AND') : 'NONE';
+  container.appendChild(makeRuleBlock(r.severity, logic, r.conditions || []));
+});
+
+document.getElementById('svr-add-rule').addEventListener('click', function() {
+  container.appendChild(makeRuleBlock('', 'AND', []));
+});
+
+// Serialize to JSON on submit
+document.getElementById('override-form').addEventListener('submit', function() {
+  const rules = [];
+  document.querySelectorAll('[data-rule]').forEach(function(block) {
+    const sev   = block.querySelector('[data-sev]').value;
+    if (!sev) return;
+    const logic = block.querySelector('[data-logic]').value;
+    const conds = [];
+    if (logic !== 'NONE') {
+      block.querySelectorAll('[data-cond]').forEach(function(row) {
+        const field = row.querySelector('[data-field]').value.trim();
+        if (!field) return;
+        conds.push({
+          field: field,
+          op:    row.querySelector('[data-op]').value,
+          value: row.querySelector('[data-value]').value,
+        });
+      });
+    }
+    rules.push({ severity: sev, logic: logic === 'NONE' ? 'AND' : logic, conditions: conds });
+  });
+  document.getElementById('svr-json').value = JSON.stringify(rules);
+});
+</script>
+</div>

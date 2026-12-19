@@ -1,0 +1,163 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<p class="description">
+  <?= $this->translate('Each rule monitors traps from one or more hosts and exposes a check result to Icinga. The check returns CRITICAL/WARNING/OK based on unacknowledged trap severity within the lookback window.') ?>
+</p>
+
+<?php if ($this->canManage): ?>
+<p>
+  <a href="<?= $this->href('snmptraps/monitor/edit') ?>" class="btn-primary">
+    + <?= $this->translate('Add Monitoring Rule') ?>
+  </a>
+</p>
+<?php endif ?>
+
+<?php if (empty($this->rules)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No monitoring rules configured yet.') ?></p>
+<?php else: ?>
+<table class="common-table">
+  <thead>
+    <tr>
+      <th><?= $this->translate('Rule') ?></th>
+      <th><?= $this->translate('Hosts (IP / Hostname)') ?></th>
+      <th><?= $this->translate('Severity') ?></th>
+      <th><?= $this->translate('Window') ?></th>
+      <th><?= $this->translate('OID Filter') ?></th>
+      <th><?= $this->translate('Status') ?></th>
+      <?php if ($this->canManage): ?><th></th><?php endif ?>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->rules as $rule): ?>
+    <?php
+    $patterns = is_string($rule['host_patterns'])
+      ? (json_decode($rule['host_patterns'], true) ?? [])
+      : (array)$rule['host_patterns'];
+    ?>
+    <tr class="<?= $rule['enabled'] ? '' : 'filter-rule disabled' ?>">
+      <td>
+        <strong><?= $this->escape($rule['name']) ?></strong>
+        <?php if ($rule['description']): ?>
+        <br><small class="description"><?= $this->escape(mb_strimwidth($rule['description'], 0, 60, '…')) ?></small>
+        <?php endif ?>
+      </td>
+      <td>
+        <?php foreach (array_slice($patterns, 0, 3) as $p): ?>
+          <code><?= $this->escape($p) ?></code><br>
+        <?php endforeach ?>
+        <?php if (count($patterns) > 3): ?>
+          <small class="description">+<?= count($patterns) - 3 ?> more</small>
+        <?php endif ?>
+      </td>
+      <td>
+        <span class="badge severity-<?= $this->escape($rule['min_severity']) ?>">
+          &ge; <?= strtoupper($this->escape($rule['min_severity'])) ?>
+        </span>
+      </td>
+      <td>
+        <?= (int)$rule['lookback_hours'] ?>h
+        <?php if ($rule['only_unacked']): ?><br><small class="description"><?= $this->translate('unacked only') ?></small><?php endif ?>
+      </td>
+      <td>
+        <?php if ($rule['trap_oid_filter']): ?>
+          <code class="trap-oid"><?= $this->escape(mb_strimwidth($rule['trap_oid_filter'], 0, 25, '…')) ?>.*</code>
+        <?php else: ?>
+          <span class="description"><?= $this->translate('all OIDs') ?></span>
+        <?php endif ?>
+      </td>
+      <td>
+        <?= $rule['enabled']
+          ? '<span class="badge state-ok">ON</span>'
+          : '<span class="badge state-critical">OFF</span>' ?>
+      </td>
+      <?php if ($this->canManage): ?>
+      <td style="white-space:nowrap">
+        <a href="<?= $this->href('snmptraps/monitor/edit', ['id' => $rule['id']]) ?>"><?= $this->translate('Edit') ?></a>
+        |
+        <form method="post"
+              action="<?= $this->href('snmptraps/monitor/delete', ['id' => $rule['id']]) ?>"
+              style="display:inline"
+              onsubmit="return confirm('<?= $this->translate('Delete this rule?') ?>')">
+          <button type="submit" class="link-button"><?= $this->translate('Delete') ?></button>
+        </form>
+      </td>
+      <?php endif ?>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+
+<h2><?= $this->translate('Icinga Integration') ?></h2>
+
+<h3><?= $this->translate('Option A: Monitor rule (recommended for groups of hosts)') ?></h3>
+<p class="description"><?= $this->translate('Define a rule above, then use it as an Icinga check. One rule can cover many hosts.') ?></p>
+<pre class="source-code"># Test manually (run as icinga or www-data):
+icingacli snmptraps check rule --id 1
+icingacli snmptraps check rule --name "Firewall Cluster"
+
+# Icinga2 CheckCommand:
+object CheckCommand "snmptrap_monitor" {
+  command = [ "/usr/bin/icingacli", "snmptraps", "check", "rule" ]
+  arguments = {
+    "--id" = "$snmptrap_monitor_id$"
+  }
+}
+
+apply Service "SNMP Trap Monitor" {
+  check_command = "snmptrap_monitor"
+  vars.snmptrap_monitor_id = host.vars.snmptrap_monitor_id
+  assign where host.vars.snmptrap_monitor_id
+}
+
+object Host "my-firewall" {
+  // ...
+  vars.snmptrap_monitor_id = <?= empty($this->rules) ? 1 : (int)($this->rules[0]['id'] ?? 1) ?>
+}</pre>
+
+<h3><?= $this->translate('Option B: Per-host check (no rule needed)') ?></h3>
+<p class="description"><?= $this->translate('Check all traps from a specific IP or hostname directly — matches host_address, FQDN, and short hostname.') ?></p>
+<pre class="source-code"># Test manually:
+icingacli snmptraps check host --host 192.168.1.1
+icingacli snmptraps check host --host fw01.example.com --hours 4 --severity warning
+
+# Useful flags:
+#   --all             Count all severities (overrides --severity)
+#   --short           One-line summary instead of one line per trap
+#   --last-trap-only  Show only the most recent trap; exit code based on that trap alone
+#   --reset-on-ok     If the most recent trap is info/notice/debug, force OK (auto-recover)
+#   --unacked 0       Include already-acknowledged traps
+
+# Severity -> Icinga state mapping:
+#   debug, info, notice                    -> OK
+#   warning                                -> WARNING
+#   error, critical, alert, emergency      -> CRITICAL
+
+# Icinga2 CheckCommand:
+object CheckCommand "snmptrap_host" {
+  command = [ "/usr/bin/icingacli", "snmptraps", "check", "host" ]
+  arguments = {
+    "--host"           = "$snmptrap_host$"
+    "--hours"          = { value = "$snmptrap_hours$";    required = false }
+    "--severity"       = { value = "$snmptrap_severity$"; required = false }
+    "--last-trap-only" = { set_if = "$snmptrap_last_only$" }
+    "--reset-on-ok"    = { set_if = "$snmptrap_reset_on_ok$" }
+  }
+  vars.snmptrap_host         = "$host.address$"
+  vars.snmptrap_hours        = "2"
+  vars.snmptrap_severity     = "warning"
+  vars.snmptrap_last_only    = false
+  vars.snmptrap_reset_on_ok  = false
+}
+
+apply Service "SNMP Traps" {
+  check_command = "snmptrap_host"
+  assign where host.vars.snmp_trap_check == true
+}
+
+# To enable auto-recovery via info/ok trap:
+object Host "my-firewall" {
+  vars.snmptrap_reset_on_ok = true
+}</pre>
+</div>

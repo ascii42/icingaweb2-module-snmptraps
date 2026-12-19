@@ -1,0 +1,109 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<form method="post" action="<?= $this->href('snmptraps/config') ?>" class="icinga-form icinga-controls">
+
+  <!-- ------------------------------------------------------------------ -->
+  <h2><?= $this->translate('Database Connection') ?></h2>
+
+  <?php if (!empty($this->schemaStatus)): ?>
+  <?php $found = count($this->schemaStatus['found']); $total = count($this->schemaStatus['expected']); ?>
+  <p class="<?= ($found === $total) ? 'state-ok' : 'state-critical' ?>">
+    <?php if ($found === $total): ?>
+      <?= $this->translate('Schema OK') ?> — <?= $found ?>/<?= $total ?> <?= $this->translate('tables present') ?>
+    <?php else: ?>
+      <?= $found ?>/<?= $total ?> <?= $this->translate('tables present') ?> — <?= $this->translate('click "Initialize Schema" to create missing tables') ?>
+    <?php endif ?>
+  </p>
+  <?php endif ?>
+
+  <div class="control-group">
+    <label><?= $this->translate('Database Type') ?></label>
+    <select name="db_type">
+      <option value="mysql" <?= ($this->config->get('database','type','mysql') === 'mysql') ? 'selected':'' ?>>MySQL / MariaDB</option>
+      <option value="pgsql" <?= ($this->config->get('database','type','mysql') === 'pgsql') ? 'selected':'' ?>>PostgreSQL</option>
+    </select>
+  </div>
+  <div class="control-group">
+    <label><?= $this->translate('Host') ?></label>
+    <input type="text" name="db_host"
+           value="<?= $this->escape($this->config->get('database','host','localhost')) ?>"
+           placeholder="localhost">
+  </div>
+  <div class="control-group">
+    <label><?= $this->translate('Port') ?></label>
+    <input type="number" name="db_port" min="1" max="65535"
+           value="<?= (int)$this->config->get('database','port',3306) ?>">
+  </div>
+  <div class="control-group">
+    <label><?= $this->translate('Database Name') ?></label>
+    <input type="text" name="db_name"
+           value="<?= $this->escape($this->config->get('database','dbname','icingaweb2')) ?>"
+           placeholder="icingaweb2">
+  </div>
+  <div class="control-group">
+    <label><?= $this->translate('Username') ?></label>
+    <input type="text" name="db_user"
+           value="<?= $this->escape($this->config->get('database','username','')) ?>"
+           placeholder="icingaweb2" autocomplete="off">
+  </div>
+  <div class="control-group">
+    <label><?= $this->translate('Password') ?></label>
+    <input type="password" name="db_pass"
+           value="<?= $this->escape($this->config->get('database','password','')) ?>"
+           autocomplete="new-password">
+    <p class="description"><?= $this->translate('Stored in /etc/icingaweb2/modules/snmptraps/config.ini') ?></p>
+  </div>
+  <div class="control-group form-controls">
+    <button type="submit" name="test_connection" value="1" class="btn-primary"><?= $this->translate('Test Connection') ?></button>
+    <button type="submit" name="init_schema" value="1" class="btn-primary"><?= $this->translate('Initialize / Update Schema') ?></button>
+    <span class="description"><?= $this->translate('CREATE TABLE IF NOT EXISTS — safe to run multiple times') ?></span>
+  </div>
+
+  <!-- ------------------------------------------------------------------ -->
+  <h2><?= $this->translate('Daemon Settings') ?></h2>
+
+  <div class="control-group">
+    <label><?= $this->translate('MIB Directory') ?></label>
+    <input type="text" name="mib_dir"
+           value="<?= $this->escape($this->config->get('daemon','mib_dir','/etc/icingaweb2/modules/snmptraps/mibs')) ?>">
+    <p class="description"><?= $this->translate('Path where uploaded MIB files are stored. Must be writable by the web server user.') ?></p>
+  </div>
+  <p>
+    <?= $this->translate('The daemon is configured separately in') ?>
+    <code>/etc/icingaweb2/modules/snmptraps/daemon.conf</code>.
+    <?= $this->translate('See') ?> <code>daemon/snmptraps-daemon.conf.example</code>
+    <?= $this->translate('for all options (SNMPv3 users, listen port, privilege drop, etc.).') ?>
+  </p>
+
+  <!-- ------------------------------------------------------------------ -->
+  <h2><?= $this->translate('Database Housekeeping') ?></h2>
+  <p>
+    <?= $this->translate('Old traps are deleted automatically. Set 0 to keep forever.') ?>
+    <?= $this->translate('For automated cleanup, add to cron:') ?>
+    <code>icingacli snmptraps housekeeping run</code>
+  </p>
+
+  <div class="control-group">
+    <label><?= $this->translate('Trap Retention (days)') ?></label>
+    <input type="number" name="retention_days" min="0" max="99999"
+           value="<?= (int)$this->config->get('housekeeping','retention_days',90) ?>">
+    <p class="description"><?= $this->translate('Delete all traps older than this many days. 0 = keep forever.') ?></p>
+  </div>
+  <div class="control-group">
+    <label><?= $this->translate('Acknowledged Trap Retention (days)') ?></label>
+    <input type="number" name="retention_acknowledged_days" min="0" max="99999"
+           value="<?= (int)$this->config->get('housekeeping','retention_acknowledged_days',30) ?>">
+    <p class="description"><?= $this->translate('Delete acknowledged traps sooner than the global retention period. 0 = use global retention.') ?></p>
+  </div>
+  <div class="control-group form-controls">
+    <button type="submit" name="run_housekeeping" value="1" class="btn-primary"><?= $this->translate('Run Housekeeping Now') ?></button>
+  </div>
+
+  <!-- ------------------------------------------------------------------ -->
+  <div class="control-group form-controls">
+    <button type="submit" class="btn-primary"><?= $this->translate('Save Configuration') ?></button>
+  </div>
+
+</form>
+</div>

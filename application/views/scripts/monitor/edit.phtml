@@ -1,0 +1,101 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->escape($this->title) ?></h2>
+<a href="<?= $this->href('snmptraps/monitor') ?>">&larr; <?= $this->translate('Back') ?></a>
+
+<?php
+$rule      = $this->rule;
+$isEdit    = $rule !== null;
+$formAction = $isEdit
+  ? $this->href('snmptraps/monitor/edit', ['id' => $rule['id']])
+  : $this->href('snmptraps/monitor/edit');
+
+$patterns = '';
+if ($isEdit) {
+    $pArr    = is_string($rule['host_patterns'])
+        ? (json_decode($rule['host_patterns'], true) ?? [])
+        : (array)$rule['host_patterns'];
+    $patterns = implode("\n", $pArr);
+}
+?>
+
+<form method="post" action="<?= $formAction ?>" class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Rule Name') ?> *</label></div>
+    <input type="text" name="name" required
+           value="<?= $this->escape($rule['name'] ?? '') ?>"
+           placeholder="<?= $this->translate('e.g. Firewall Cluster') ?>">
+    <p class="description"><?= $this->translate('Used as the Icinga check description hint.') ?></p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Description') ?></label></div>
+    <input type="text" name="description"
+           value="<?= $this->escape($rule['description'] ?? '') ?>">
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Host Patterns') ?> *</label></div>
+    <textarea name="host_patterns" rows="5" required
+              placeholder="<?= $this->translate('One per line. Add both IP and hostname for the same host:&#10;192.168.1.10&#10;fw01.example.com&#10;10.0.0.*') ?>"><?=
+      $this->escape($patterns)
+    ?></textarea>
+    <p class="description">
+      <?= $this->translate('One entry per line — IP address, hostname, or wildcard. Traps are matched against both the source IP and hostname, so add both for a physical host to avoid missing traps. Wildcards: 10.0.0.* (prefix), 10.0.0.0/24 (CIDR), * (any).') ?>
+    </p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Trap OID Filter') ?></label></div>
+    <input type="text" name="trap_oid_filter"
+           value="<?= $this->escape($rule['trap_oid_filter'] ?? '') ?>"
+           placeholder="<?= $this->translate('e.g. 1.3.6.1.4.1.12356 — leave empty for all traps') ?>"
+           style="font-family:monospace">
+    <p class="description"><?= $this->translate('Only count traps whose OID starts with this value. Leave empty to count all traps.') ?></p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Minimum Severity') ?></label></div>
+    <select name="min_severity">
+      <?php foreach (['debug'=>'DEBUG','info'=>'INFO','notice'=>'NOTICE','warning'=>'WARNING','error'=>'ERROR','critical'=>'CRITICAL','alert'=>'ALERT','emergency'=>'EMERGENCY','unknown'=>'UNKNOWN'] as $val => $label): ?>
+      <option value="<?= $val ?>" <?= (($rule['min_severity'] ?? 'info') === $val) ? 'selected' : '' ?>>
+        <?= $label ?>
+      </option>
+      <?php endforeach ?>
+    </select>
+    <p class="description"><?= $this->translate('Only traps at or above this severity level are counted. INFO counts everything.') ?></p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Lookback Hours') ?></label></div>
+    <input type="number" name="lookback_hours" min="1" max="8760"
+           value="<?= (int)($rule['lookback_hours'] ?? 2) ?>"
+           style="width:80px">
+    <p class="description"><?= $this->translate('Only look at traps received within this time window. 24 = last 24 hours.') ?></p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-only-unacked"><?= $this->translate('Only Unacknowledged') ?></label></div>
+    <input type="checkbox" id="cb-only-unacked" name="only_unacked" value="1" class="sr-only"
+           <?= (!isset($rule['only_unacked']) || $rule['only_unacked']) ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-only-unacked" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-only-unacked"><?= $this->translate('Only count unacknowledged traps') ?></label>
+    <p class="description"><?= $this->translate('When checked, acknowledged traps are excluded — the check recovers automatically when you acknowledge traps in the UI.') ?></p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-mon-enabled"><?= $this->translate('Enabled') ?></label></div>
+    <input type="checkbox" id="cb-mon-enabled" name="enabled" value="1" class="sr-only"
+           <?= (!isset($rule['enabled']) || $rule['enabled']) ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-mon-enabled" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-mon-enabled"><?= $this->translate('Rule enabled') ?></label>
+  </div>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Save Rule') ?></button>
+    <a href="<?= $this->href('snmptraps/monitor') ?>" class="link-button"><?= $this->translate('Cancel') ?></a>
+  </div>
+</form>
+</div>

@@ -1,0 +1,217 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls">
+  <?= $this->tabs ?>
+</div>
+<div class="content">
+<?php $st = $this->daemonStatus; ?>
+<div class="daemon-status">
+  <span class="status-dot <?= $st['running'] ? 'running' : ($st['method'] === 'unknown' ? 'unknown' : 'stopped') ?>"></span>
+  <strong><?= $st['running'] ? $this->translate('Daemon running') : $this->translate('Daemon stopped') ?></strong>
+  <span class="description"><?= $this->escape($st['detail']) ?></span>
+</div>
+
+<div class="daemon-controls icinga-controls">
+  <form method="post" action="<?= $this->href('snmptraps/config/daemon') ?>" style="display:inline">
+    <button type="submit" name="daemon_start" value="1" class="btn-primary"
+            <?= $st['running'] ? 'disabled' : '' ?>><?= $this->translate('Start') ?></button>
+  </form>
+  <form method="post" action="<?= $this->href('snmptraps/config/daemon') ?>" style="display:inline">
+    <button type="submit" name="daemon_stop" value="1" class="btn-remove"
+            <?= !$st['running'] ? 'disabled' : '' ?>><?= $this->translate('Stop') ?></button>
+  </form>
+  <form method="post" action="<?= $this->href('snmptraps/config/daemon') ?>" style="display:inline">
+    <button type="submit" name="daemon_restart" value="1" class="btn-primary"><?= $this->translate('Restart') ?></button>
+  </form>
+</div>
+
+<hr>
+
+<form method="post" action="<?= $this->href('snmptraps/config/daemon') ?>" class="icinga-form icinga-controls">
+  <h3 style="margin-top:0"><?= $this->translate('Network') ?></h3>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Listen Address') ?></label></div>
+    <input type="text" name="listen_address"
+           value="<?= $this->escape($this->config->get('daemon','listen_address','0.0.0.0')) ?>"
+           placeholder="0.0.0.0">
+    <p class="description"><?= $this->translate('IP address the daemon listens on. Use 0.0.0.0 for all interfaces.') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Listen Port') ?></label></div>
+    <input type="number" name="listen_port" min="1" max="65535" style="width:100px"
+           value="<?= (int)$this->config->get('daemon','listen_port',162) ?>">
+    <p class="description"><?= $this->translate('UDP port for SNMP traps (default: 162). Ports below 1024 require root or CAP_NET_BIND_SERVICE.') ?></p>
+  </div>
+
+  <h3><?= $this->translate('Process') ?></h3>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Run as User') ?></label></div>
+    <input type="text" name="daemon_user"
+           value="<?= $this->escape($this->config->get('daemon','user','icinga')) ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Run as Group') ?></label></div>
+    <input type="text" name="daemon_group"
+           value="<?= $this->escape($this->config->get('daemon','group','icinga')) ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Log Level') ?></label></div>
+    <?php $logLevel = strtoupper($this->config->get('daemon','log_level','INFO')); ?>
+    <select name="log_level">
+      <?php foreach (['DEBUG','INFO','WARNING','ERROR','CRITICAL'] as $lvl): ?>
+      <option value="<?= $lvl ?>" <?= $logLevel === $lvl ? 'selected' : '' ?>><?= $lvl ?></option>
+      <?php endforeach ?>
+    </select>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-autostart"><?= $this->translate('Autostart') ?></label></div>
+    <input type="checkbox" id="cb-autostart" name="autostart" value="1" class="sr-only"
+           <?= $st['autostart'] ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-autostart" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-autostart"><?= $this->translate('Start daemon automatically on boot (systemctl enable)') ?></label>
+  </div>
+
+  <h3><?= $this->translate('Trap Processing') ?></h3>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('MIB Directory') ?></label></div>
+    <input type="text" name="mib_dir"
+           value="<?= $this->escape($this->config->get('daemon','mib_dir','/etc/icingaweb2/modules/snmptraps/mibs')) ?>">
+    <p class="description"><?= $this->translate('Path where uploaded MIB files are stored. Must be writable by the web server user.') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-resolve"><?= $this->translate('Resolve Hostnames') ?></label></div>
+    <input type="checkbox" id="cb-resolve" name="resolve_hostnames" value="1" class="sr-only"
+           <?= $this->config->get('daemon','resolve_hostnames','0') === '1' ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-resolve" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-resolve"><?= $this->translate('Perform a reverse DNS lookup for each trap sender') ?></label>
+    <p class="description"><?= $this->translate('May add latency under high trap rates.') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Filter Reload Interval') ?></label></div>
+    <input type="number" name="filter_reload_interval" min="5" style="width:100px"
+           value="<?= (int)$this->config->get('daemon','filter_reload_interval',60) ?>">
+    <span><?= $this->translate('seconds') ?></span>
+    <p class="description"><?= $this->translate('How often the daemon re-reads trap filters from the database.') ?></p>
+  </div>
+
+  <h3><?= $this->translate('SNMPv3') ?></h3>
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-v3any"><?= $this->translate('Accept Any User') ?></label></div>
+    <input type="checkbox" id="cb-v3any" name="v3_accept_any" value="1" class="sr-only"
+           <?= $this->v3acceptAny ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-v3any" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-v3any"><?= $this->translate('Accept SNMPv3 traps from any user without authentication') ?></label>
+    <p class="description"><?= $this->translate('When enabled, traps from unknown users are accepted without credential verification. Only works for senders using noAuthNoPriv or authNoPriv — encrypted traps from unconfigured users are still dropped.') ?></p>
+  </div>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Save') ?></button>
+    <button type="submit" name="save_restart" value="1" class="btn-primary"><?= $this->translate('Save &amp; Restart') ?></button>
+  </div>
+</form>
+
+<hr>
+<h3><?= $this->translate('SNMPv3 Users') ?></h3>
+
+<?php if (!empty($this->v3users)): ?>
+<table class="common-table" style="width:100%;margin-bottom:1rem">
+  <thead>
+    <tr>
+      <th><?= $this->translate('Username') ?></th>
+      <th><?= $this->translate('Auth Protocol') ?></th>
+      <th><?= $this->translate('Privacy Protocol') ?></th>
+      <th><?= $this->translate('Security Level') ?></th>
+      <th style="width:1%"></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->v3users as $username => $info): ?>
+    <tr>
+      <td><code><?= $this->escape($username) ?></code></td>
+      <td><?= $info['auth_proto'] !== '' ? $this->escape($info['auth_proto']) : '<span class="description">—</span>' ?></td>
+      <td><?= $info['priv_proto'] !== '' ? $this->escape($info['priv_proto']) : '<span class="description">—</span>' ?></td>
+      <td><small class="description"><?= $this->escape($info['mode']) ?></small></td>
+      <td>
+        <form method="post" action="<?= $this->href('snmptraps/config/daemon') ?>" style="display:inline">
+          <input type="hidden" name="v3_delete_user" value="<?= $this->escape($username) ?>">
+          <button type="submit" name="v3_delete" value="1" class="link-button"
+                  style="color:#e74c3c"
+                  onclick="return confirm('<?= sprintf($this->translate("Delete SNMPv3 user '%s'?"), $this->escape($username)) ?>')">
+            <?= $this->translate('Delete') ?>
+          </button>
+        </form>
+      </td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php else: ?>
+<p class="description"><?= $this->translate('No SNMPv3 users configured yet.') ?></p>
+<?php endif ?>
+
+<div style="margin-top:.5rem">
+  <button type="button" class="link-button" id="toggle-add-v3user"
+          style="font-weight:bold;padding:.4rem 0">
+    + <?= $this->translate('Add SNMPv3 User') ?>
+  </button>
+</div>
+<div id="add-v3user-form" style="display:none;margin-top:.5rem">
+  <form method="post" action="<?= $this->href('snmptraps/config/daemon') ?>"
+        class="icinga-form icinga-controls">
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Username') ?> *</label></div>
+      <input type="text" name="v3_username" required placeholder="mydevice">
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Auth Protocol') ?></label></div>
+      <select name="v3_auth_proto">
+        <option value="noauth"><?= $this->translate('None (noAuthNoPriv)') ?></option>
+        <option value="sha">SHA-1</option>
+        <option value="sha256">SHA-256</option>
+        <option value="sha384">SHA-384</option>
+        <option value="sha512">SHA-512</option>
+        <option value="md5">MD5</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Auth Password') ?></label></div>
+      <input type="password" name="v3_auth_pass" autocomplete="new-password"
+             placeholder="<?= $this->translate('Required when auth protocol is set') ?>">
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Privacy Protocol') ?></label></div>
+      <select name="v3_priv_proto">
+        <option value=""><?= $this->translate('None (authNoPriv)') ?></option>
+        <option value="aes">AES-128</option>
+        <option value="aes256">AES-256</option>
+        <option value="aes192">AES-192</option>
+        <option value="des">DES</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Privacy Password') ?></label></div>
+      <input type="password" name="v3_priv_pass" autocomplete="new-password"
+             placeholder="<?= $this->translate('Required when privacy protocol is set') ?>">
+    </div>
+    <div class="control-group form-controls">
+      <div class="control-label-group"></div>
+      <button type="submit" name="v3_add" value="1" class="btn-primary"><?= $this->translate('Add User') ?></button>
+    </div>
+  </form>
+</div>
+<script>
+document.getElementById('toggle-add-v3user').addEventListener('click', function() {
+  var el = document.getElementById('add-v3user-form');
+  var open = el.style.display !== 'none';
+  el.style.display = open ? 'none' : '';
+  this.textContent = (open ? '+ ' : '▾ ') + <?= json_encode($this->translate('Add SNMPv3 User')) ?>;
+});
+</script>
+
+<p class="description" style="margin-top:1rem">
+  <?= $this->translate('Settings saved here are written to') ?>
+  <code>/etc/icingaweb2/modules/snmptraps/config.ini</code>
+  <?= $this->translate('and override') ?>
+  <code>daemon.conf</code>.
+</p>
+</div>

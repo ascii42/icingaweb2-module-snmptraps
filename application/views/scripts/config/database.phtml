@@ -1,0 +1,67 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls">
+  <?= $this->tabs ?>
+</div>
+<div class="content">
+<?php if (!empty($this->schemaStatus)): ?>
+<?php $found = count($this->schemaStatus['found']); $total = count($this->schemaStatus['expected']); ?>
+<div class="<?= ($found === $total) ? 'state-ok' : 'state-critical' ?>" style="padding:6px 0 10px">
+  <?php if ($found === $total): ?>
+    <strong><?= $this->translate('Schema OK') ?></strong> — <?= $found ?>/<?= $total ?> <?= $this->translate('tables present') ?>
+  <?php else: ?>
+    <?= $found ?>/<?= $total ?> <?= $this->translate('tables present') ?> —
+    <?= $this->translate('click "Save &amp; Initialize Schema" to create missing tables') ?>
+  <?php endif ?>
+</div>
+<?php endif ?>
+
+<form method="post" action="<?= $this->href('snmptraps/config/database') ?>" class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Database Type') ?></label></div>
+    <select name="db_type">
+      <option value="mysql" <?= ($this->config->get('database','type','mysql') === 'mysql') ? 'selected':'' ?>>MySQL / MariaDB</option>
+      <option value="pgsql" <?= ($this->config->get('database','type','mysql') === 'pgsql') ? 'selected':'' ?>>PostgreSQL</option>
+    </select>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Host') ?></label></div>
+    <input type="text" name="db_host"
+           value="<?= $this->escape($this->config->get('database','host','localhost')) ?>"
+           placeholder="localhost">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Port') ?></label></div>
+    <input type="number" name="db_port" min="1" max="65535" style="width:100px"
+           value="<?= (int)$this->config->get('database','port',3306) ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Database Name') ?></label></div>
+    <input type="text" name="db_name"
+           value="<?= $this->escape($this->config->get('database','dbname','icingaweb2')) ?>"
+           placeholder="icingaweb2">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Username') ?></label></div>
+    <input type="text" name="db_user"
+           value="<?= $this->escape($this->config->get('database','username','')) ?>"
+           placeholder="icingaweb2" autocomplete="off">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Password') ?></label></div>
+    <input type="password" name="db_pass"
+           value="<?= $this->escape($this->config->get('database','password','')) ?>"
+           autocomplete="new-password">
+    <p class="description"><?= $this->translate('Stored in /etc/icingaweb2/modules/snmptraps/config.ini') ?></p>
+  </div>
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Save') ?></button>
+    <button type="submit" name="test_connection" value="1" class="btn-primary"><?= $this->translate('Save &amp; Test Connection') ?></button>
+    <button type="submit" name="init_schema" value="1" class="btn-primary"><?= $this->translate('Save &amp; Initialize Schema') ?></button>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"></div>
+    <p class="description"><?= $this->translate('"Initialize Schema" uses CREATE TABLE IF NOT EXISTS and ALTER TABLE — safe to run multiple times.') ?></p>
+  </div>
+</form>
+</div>

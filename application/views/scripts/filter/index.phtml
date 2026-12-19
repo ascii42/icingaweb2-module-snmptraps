@@ -1,0 +1,88 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<p class="description">
+  <?= $this->translate('Filter rules are evaluated by the trap daemon before writing to the database. Rules run in priority order (lowest first); the first matching rule decides the action. All conditions within a rule must match (AND logic).') ?>
+</p>
+
+<?php if ($this->canManage): ?>
+<p><a href="<?= $this->href('snmptraps/filter/add') ?>" class="btn-primary">
+  + <?= $this->translate('Add Rule') ?>
+</a></p>
+<?php endif ?>
+
+<?php if (empty($this->rules)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No filter rules defined. All traps are written to the database.') ?></p>
+<?php else: ?>
+<table class="common-table">
+  <thead>
+    <tr>
+      <th><?= $this->translate('Priority') ?></th>
+      <th><?= $this->translate('Name') ?></th>
+      <th><?= $this->translate('Action') ?></th>
+      <th><?= $this->translate('Conditions') ?></th>
+      <th><?= $this->translate('Status') ?></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->rules as $rule): ?>
+    <?php
+      $conditions = is_string($rule['conditions'])
+        ? json_decode($rule['conditions'], true)
+        : $rule['conditions'];
+    ?>
+    <tr class="filter-rule <?= $rule['enabled'] ? '' : 'disabled' ?>">
+      <td><?= (int)$rule['priority'] ?></td>
+      <td>
+        <strong><?= $this->escape($rule['name']) ?></strong>
+        <?php if ($rule['description']): ?>
+          <br><span class="description"><?= $this->escape($rule['description']) ?></span>
+        <?php endif ?>
+      </td>
+      <td>
+        <span class="badge action-<?= $this->escape($rule['action']) ?>">
+          <?= strtoupper($this->escape($rule['action'])) ?>
+        </span>
+        <?php if ($rule['action_param']): ?>
+          <code><?= $this->escape($rule['action_param']) ?></code>
+        <?php endif ?>
+      </td>
+      <td class="conditions-cell">
+        <?php foreach ((array)$conditions as $cond): ?>
+          <span class="condition">
+            <code><?= $this->escape($cond['field'] ?? '') ?></code>
+            <?= $this->escape($cond['operator'] ?? '') ?>
+            <em><?= $this->escape($cond['value'] ?? '') ?></em>
+          </span>
+        <?php endforeach ?>
+      </td>
+      <td><?= $rule['enabled']
+            ? '<span class="badge state-ok">ENABLED</span>'
+            : '<span class="badge state-critical">DISABLED</span>' ?></td>
+      <td class="action-cell">
+        <?php if ($this->canManage): ?>
+        <a href="<?= $this->href('snmptraps/filter/edit', ['id' => $rule['id']]) ?>">
+          <?= $this->translate('Edit') ?>
+        </a>
+        |
+        <?php $toggleUrl = $this->href('snmptraps/filter/toggle', ['id' => $rule['id'], 'enabled' => ($rule['enabled'] ? '0' : '1')]) ?>
+        <form method="post" action="<?= $toggleUrl ?>" style="display:inline">
+          <button type="submit" class="link-button">
+            <?= $rule['enabled'] ? $this->translate('Disable') : $this->translate('Enable') ?>
+          </button>
+        </form>
+        |
+        <form method="post" action="<?= $this->href('snmptraps/filter/delete', ['id' => $rule['id']]) ?>"
+              style="display:inline"
+              onsubmit="return confirm('<?= $this->translate('Delete this rule?') ?>')">
+          <button type="submit" class="link-button"><?= $this->translate('Delete') ?></button>
+        </form>
+        <?php endif ?>
+      </td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+</div>

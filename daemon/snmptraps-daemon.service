@@ -1,0 +1,36 @@
+[Unit]
+Description=IcingaWeb2 SNMP Trap Receiver Daemon
+Documentation=https://github.com/ascii42/icingaweb2-module-snmptraps
+After=network.target mysql.service mariadb.service postgresql.service
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/snmptraps-venv/bin/python3 /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-daemon.py \
+    --config /etc/icingaweb2/modules/snmptraps/daemon.conf \
+    --foreground
+Restart=on-failure
+RestartSec=5
+
+; Run as root initially to bind port 162; daemon drops to user=icinga after bind
+User=root
+Group=root
+
+; Alternatively, use AmbientCapabilities to bind privileged port without full root:
+; User=icinga
+; Group=icinga
+; AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=snmptraps-daemon
+
+; Harden the service
+NoNewPrivileges=false
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/run /var/log/icingaweb2
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

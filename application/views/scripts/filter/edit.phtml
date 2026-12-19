@@ -1,0 +1,179 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->title ?></h2>
+<a href="<?= $this->href('snmptraps/filter') ?>">&larr; <?= $this->translate('Back') ?></a>
+
+<?php if (!empty($this->error)): ?>
+<div class="error"><?= $this->escape($this->error) ?></div>
+<?php endif ?>
+
+<?php
+$rule = $this->rule;
+$isEdit = $rule !== null;
+$formAction = $isEdit
+  ? $this->href('snmptraps/filter/edit', ['id' => $rule['id']])
+  : $this->href('snmptraps/filter/add');
+
+$fields = [
+  'host_address'  => $this->translate('Host IP'),
+  'host_name'     => $this->translate('Host Name'),
+  'community'     => $this->translate('Community (SNMPv1/v2c)'),
+  'snmpv3_user'   => $this->translate('SNMPv3 User'),
+  'snmp_version'  => $this->translate('SNMP Version'),
+  'trap_oid'      => $this->translate('Trap OID'),
+  'trap_name'     => $this->translate('Trap Name'),
+  'severity'      => $this->translate('Severity'),
+  'varbind_oid'   => $this->translate('Varbind OID (any)'),
+  'varbind_value' => $this->translate('Varbind Value (any)'),
+];
+$operators = [
+  'eq'         => $this->translate('equals'),
+  'ne'         => $this->translate('not equals'),
+  'contains'   => $this->translate('contains'),
+  'startswith' => $this->translate('starts with'),
+  'endswith'   => $this->translate('ends with'),
+  'regex'      => $this->translate('matches regex'),
+  'lt'         => '<',
+  'gt'         => '>',
+  'lte'        => '<=',
+  'gte'        => '>=',
+];
+$conditions = $isEdit ? ($rule['conditions'] ?? []) : [['field'=>'','operator'=>'eq','value'=>'']];
+?>
+
+<form method="post" action="<?= $formAction ?>" class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Rule Name') ?> *</label></div>
+    <input type="text" name="name" required
+           value="<?= $this->escape($rule['name'] ?? '') ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Description') ?></label></div>
+    <input type="text" name="description"
+           value="<?= $this->escape($rule['description'] ?? '') ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Priority') ?> <small>(lower = first)</small></label></div>
+    <input type="number" name="priority" min="0" max="99999"
+           value="<?= (int)($rule['priority'] ?? 100) ?>">
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Action') ?></label></div>
+    <select name="action" id="action-select">
+      <?php foreach (['drop'=>$this->translate('Drop (discard trap)'),
+                      'accept'=>$this->translate('Accept (skip remaining rules)'),
+                      'set_severity'=>$this->translate('Set Severity'),
+                      'add_tag'=>$this->translate('Add Tag')] as $val => $label): ?>
+      <option value="<?= $val ?>" <?= (($rule['action'] ?? 'drop') === $val) ? 'selected' : '' ?>>
+        <?= $label ?>
+      </option>
+      <?php endforeach ?>
+    </select>
+  </div>
+  <div class="control-group" id="action-param-group">
+    <div class="control-label-group"><label><?= $this->translate('Action Parameter') ?></label></div>
+    <input type="text" name="action_param"
+           value="<?= $this->escape($rule['action_param'] ?? '') ?>">
+    <p class="description"><?= $this->translate('Severity for set_severity; tag text for add_tag') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-enabled"><?= $this->translate('Enabled') ?></label></div>
+    <input type="checkbox" id="cb-enabled" name="enabled" value="1" class="sr-only"
+           <?= (!isset($rule['enabled']) || $rule['enabled']) ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-enabled" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-enabled"><?= $this->translate('Rule enabled') ?></label>
+  </div>
+
+  <?php if (!empty($this->v3users)): ?>
+  <datalist id="v3-users-list">
+    <?php foreach ($this->v3users as $u): ?>
+    <option value="<?= $this->escape($u) ?>">
+    <?php endforeach ?>
+  </datalist>
+  <?php endif ?>
+
+  <h3><?= $this->translate('Conditions') ?> <small><?= $this->translate('All must match (AND)') ?></small></h3>
+  <div id="conditions-container">
+  <?php foreach ($conditions as $i => $cond): ?>
+    <div class="condition-row">
+      <select name="cond_field[]">
+        <?php foreach ($fields as $fval => $flabel): ?>
+        <option value="<?= $fval ?>" <?= ($cond['field'] === $fval) ? 'selected' : '' ?>><?= $flabel ?></option>
+        <?php endforeach ?>
+      </select>
+      <select name="cond_operator[]">
+        <?php foreach ($operators as $oval => $olabel): ?>
+        <option value="<?= $oval ?>" <?= ($cond['operator'] === $oval) ? 'selected' : '' ?>><?= $olabel ?></option>
+        <?php endforeach ?>
+      </select>
+      <input type="text" name="cond_value[]" value="<?= $this->escape($cond['value'] ?? '') ?>">
+      <button type="button" class="btn-link btn-remove remove-condition">✕</button>
+    </div>
+  <?php endforeach ?>
+  </div>
+  <button type="button" id="add-condition" class="link-button"><?= $this->translate('+ Add Condition') ?></button>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Save Rule') ?></button>
+    <a href="<?= $this->href('snmptraps/filter') ?>" class="link-button"><?= $this->translate('Cancel') ?></a>
+  </div>
+</form>
+
+<script>
+const fields = <?= json_encode(array_keys($fields)) ?>;
+const operators = <?= json_encode(array_keys($operators)) ?>;
+const operatorLabels = <?= json_encode(array_values($operators)) ?>;
+
+function applyV3Datalist(row) {
+  var sel = row.querySelector('select[name="cond_field[]"]');
+  var inp = row.querySelector('input[name="cond_value[]"]');
+  if (!sel || !inp) return;
+  if (sel.value === 'community' || sel.value === 'snmpv3_user') {
+    inp.setAttribute('list', 'v3-users-list');
+  } else {
+    inp.removeAttribute('list');
+  }
+}
+
+document.getElementById('add-condition').addEventListener('click', function() {
+  const container = document.getElementById('conditions-container');
+  const row = document.createElement('div');
+  row.className = 'condition-row';
+
+  let fieldOpts = fields.map(f => `<option value="${f}">${f}</option>`).join('');
+  let opOpts = operators.map((o, i) => `<option value="${o}">${operatorLabels[i]}</option>`).join('');
+
+  row.innerHTML = `
+    <select name="cond_field[]">${fieldOpts}</select>
+    <select name="cond_operator[]">${opOpts}</select>
+    <input type="text" name="cond_value[]" value="">
+    <button type="button" class="btn-link btn-remove remove-condition">✕</button>
+  `;
+  container.appendChild(row);
+  applyV3Datalist(row);
+  row.querySelector('select[name="cond_field[]"]').addEventListener('change', function() { applyV3Datalist(row); });
+});
+
+document.addEventListener('click', function(e) {
+  if (e.target.classList.contains('remove-condition')) {
+    e.target.closest('.condition-row').remove();
+  }
+});
+
+// Show/hide action_param based on action
+document.getElementById('action-select').addEventListener('change', function() {
+  const pg = document.getElementById('action-param-group');
+  pg.style.display = ['set_severity','add_tag'].includes(this.value) ? '' : 'none';
+});
+document.getElementById('action-select').dispatchEvent(new Event('change'));
+
+// Wire v3 datalist to existing community condition rows
+document.querySelectorAll('.condition-row').forEach(function(row) {
+  applyV3Datalist(row);
+  var sel = row.querySelector('select[name="cond_field[]"]');
+  if (sel) sel.addEventListener('change', function() { applyV3Datalist(row); });
+});
+</script>
+</div>

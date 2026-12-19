@@ -1,0 +1,1800 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+/**
+ * snmptraps-daemon.php
+ * Pure-PHP SNMP trap receiver for icingaweb2-module-snmptraps.
+ *
+ * Replaces the Python daemon with zero external dependencies.
+ * Supports SNMPv1, SNMPv2c, and SNMPv3 (USM: noAuthNoPriv, authNoPriv, authPriv).
+ * SNMPv3 auth: MD5, SHA-1/224/256/384/512.  Privacy: DES-CBC, AES-128/192/256-CFB.
+ *
+ * Requirements:
+ *   PHP 7.4+  CLI
+ *   Extensions: sockets, posix, pcntl, pdo, pdo_mysql (or pdo_pgsql), openssl
+ *
+ * Usage:
+ *   sudo php snmptraps-daemon.php [--config /path/to/daemon.conf] [--foreground]
+ */
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+set_time_limit(0);
+ini_set('memory_limit', '64M');
+
+foreach (['sockets', 'pdo'] as $ext) {
+    if (!extension_loaded($ext)) {
+        fwrite(STDERR, "Required PHP extension not loaded: ext-{$ext}\n");
+        exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BER / ASN.1 primitives
+// ---------------------------------------------------------------------------
+define('ASN_INTEGER',   0x02);
+define('ASN_OCTETSTR',  0x04);
+define('ASN_NULL',      0x05);
+define('ASN_OID',       0x06);
+define('ASN_SEQUENCE',  0x30);
+define('ASN_IPADDR',    0x40);  // APPLICATION 0
+define('ASN_COUNTER32', 0x41);  // APPLICATION 1
+define('ASN_GAUGE32',   0x42);  // APPLICATION 2
+define('ASN_TIMETICKS', 0x43);  // APPLICATION 3
+define('ASN_OPAQUE',    0x44);  // APPLICATION 4
+define('ASN_COUNTER64', 0x46);  // APPLICATION 6
+define('PDU_TRAP_V1',   0xA4);  // CONTEXT CONSTRUCTED 4  (SNMPv1 Trap-PDU)
+define('PDU_TRAP_V2',   0xA7);  // CONTEXT CONSTRUCTED 7  (SNMPv2c Inform/Trap)
+
+function ber_read_len(string $data, int &$pos): int
+{
+    if ($pos >= strlen($data)) {
+        return 0;
+    }
+    $b = ord($data[$pos++]);
+    if (!($b & 0x80)) {
+        return $b;
+    }
+    $numBytes = $b & 0x7F;
+    if ($numBytes === 0) {
+        return 0;  // indefinite length — not used in SNMP
+    }
+    $len = 0;
+    for ($i = 0; $i < $numBytes; $i++) {
+        if ($pos >= strlen($data)) {
+            return 0;
+        }
+        $len = ($len << 8) | ord($data[$pos++]);
+    }
+    return $len;
+}
+
+function ber_read_tlv(string $data, int &$pos): ?array
+{
+    $dataLen = strlen($data);
+    if ($pos >= $dataLen) {
+        return null;
+    }
+    $tag = ord($data[$pos++]);
+    // Handle long-form tag (rare in SNMP, but handle gracefully)
+    if (($tag & 0x1F) === 0x1F) {
+        $tag = 0;
+        do {
+            if ($pos >= $dataLen) {
+                return null;
+            }
+            $b    = ord($data[$pos++]);
+            $tag  = ($tag << 7) | ($b & 0x7F);
+        } while ($b & 0x80);
+    }
+    $len   = ber_read_len($data, $pos);
+    if ($pos + $len > $dataLen) {
+        return null;  // truncated packet
+    }
+    $value = (string) substr($data, $pos, $len);
+    $pos  += $len;
+    return ['tag' => $tag, 'len' => $len, 'value' => $value];
+}
+
+function ber_children(string $data): array
+{
+    $children = [];
+    $pos      = 0;
+    $dataLen  = strlen($data);
+    while ($pos < $dataLen) {
+        $tlv = ber_read_tlv($data, $pos);
+        if ($tlv === null) {
+            break;
+        }
+        $children[] = $tlv;
+    }
+    return $children;
+}
+
+function decode_integer(string $data): int
+{
+    if ($data === '') {
+        return 0;
+    }
+    $n      = strlen($data);
+    $signed = ord($data[0]) & 0x80;
+    $val    = 0;
+    for ($i = 0; $i < $n; $i++) {
+        $val = ($val << 8) | ord($data[$i]);
+    }
+    if ($signed && $n <= 7) {
+        $val -= (1 << (8 * $n));
+    }
+    return $val;
+}
+
+function decode_unsigned(string $data): int
+{
+    $val = 0;
+    for ($i = 0, $n = strlen($data); $i < $n; $i++) {
+        $val = ($val * 256) + ord($data[$i]);
+    }
+    return $val;
+}
+
+function decode_oid(string $data): string
+{
+    if ($data === '') {
+        return '';
+    }
+    $n    = strlen($data);
+    $oids = [];
+    $b0   = ord($data[0]);
+    $oids[] = intdiv($b0, 40);
+    $oids[] = $b0 % 40;
+    $val  = 0;
+    for ($i = 1; $i < $n; $i++) {
+        $b   = ord($data[$i]);
+        $val = ($val << 7) | ($b & 0x7F);
+        if (!($b & 0x80)) {
+            $oids[] = $val;
+            $val    = 0;
+        }
+    }
+    return implode('.', $oids);
+}
+
+function decode_ipv4(string $data): string
+{
+    if (strlen($data) !== 4) {
+        return '0.0.0.0';
+    }
+    return sprintf('%d.%d.%d.%d',
+        ord($data[0]), ord($data[1]), ord($data[2]), ord($data[3]));
+}
+
+function decode_varbind_value(int $tag, string $data): array
+{
+    switch ($tag) {
+        case ASN_INTEGER:
+            return ['value' => (string) decode_integer($data), 'value_type' => 'INTEGER'];
+        case ASN_OCTETSTR:
+        case ASN_OPAQUE:
+            $str = $data;
+            if ($str !== '' && !mb_check_encoding($str, 'UTF-8')) {
+                $str = '0x' . bin2hex($data);
+            }
+            return ['value' => $str, 'value_type' => 'OctetString'];
+        case ASN_NULL:
+            return ['value' => '', 'value_type' => 'NULL'];
+        case ASN_OID:
+            return ['value' => decode_oid($data), 'value_type' => 'OID'];
+        case ASN_IPADDR:
+            return ['value' => decode_ipv4($data), 'value_type' => 'IpAddress'];
+        case ASN_COUNTER32:
+            return ['value' => (string) decode_unsigned($data), 'value_type' => 'Counter32'];
+        case ASN_GAUGE32:
+            return ['value' => (string) decode_unsigned($data), 'value_type' => 'Gauge32'];
+        case ASN_TIMETICKS:
+            return ['value' => (string) decode_unsigned($data), 'value_type' => 'TimeTicks'];
+        case ASN_COUNTER64:
+            return ['value' => (string) decode_unsigned($data), 'value_type' => 'Counter64'];
+        default:
+            return ['value' => '0x' . bin2hex($data), 'value_type' => sprintf('0x%02X', $tag)];
+    }
+}
+
+function parse_varbinds(string $data): array
+{
+    $varbinds = [];
+    foreach (ber_children($data) as $seq) {
+        if ($seq['tag'] !== ASN_SEQUENCE) {
+            continue;
+        }
+        $fields = ber_children($seq['value']);
+        if (count($fields) < 2 || $fields[0]['tag'] !== ASN_OID) {
+            continue;
+        }
+        $oid     = decode_oid($fields[0]['value']);
+        $decoded = decode_varbind_value($fields[1]['tag'], $fields[1]['value']);
+        $varbinds[] = [
+            'oid'        => $oid,
+            'value'      => $decoded['value'],
+            'value_type' => $decoded['value_type'],
+            'oid_name'   => null,
+        ];
+    }
+    return $varbinds;
+}
+
+// ---------------------------------------------------------------------------
+// SNMPv3 / USM support — RFC 3414 (USM), RFC 3826 (AES)
+// ---------------------------------------------------------------------------
+
+/** Map protocol name to PHP hash algorithm. */
+function snmpv3_hash_algo(string $proto): string
+{
+    switch (strtolower($proto)) {
+        case 'md5':                       return 'md5';
+        case 'sha': case 'sha1':          return 'sha1';
+        case 'sha224': case 'sha-224':    return 'sha224';
+        case 'sha256': case 'sha-256':    return 'sha256';
+        case 'sha384': case 'sha-384':    return 'sha384';
+        case 'sha512': case 'sha-512':    return 'sha512';
+        default:                          return 'sha1';
+    }
+}
+
+/** HMAC truncation length in bytes per RFC 3414/7860. */
+function snmpv3_hmac_trunclen(string $proto): int
+{
+    switch (strtolower($proto)) {
+        case 'md5':                       return 12;
+        case 'sha': case 'sha1':          return 12;
+        case 'sha224': case 'sha-224':    return 16;
+        case 'sha256': case 'sha-256':    return 24;
+        case 'sha384': case 'sha-384':    return 32;
+        case 'sha512': case 'sha-512':    return 48;
+        default:                          return 12;
+    }
+}
+
+/**
+ * RFC 3414 §A.2.1 — Password-to-Key with engine-ID localisation.
+ * Hashes exactly 1,048,576 bytes of cycling password, then localises
+ * the result against the engine ID. Results are cached by (algo, engineID, password).
+ */
+function snmpv3_password_to_key(string $password, string $engineIdBin, string $hashAlgo): string
+{
+    static $cache = [];
+    $ck = $hashAlgo . ':' . base64_encode($engineIdBin) . ':' . $password;
+    if (isset($cache[$ck])) {
+        return $cache[$ck];
+    }
+    if ($password === '') {
+        $password = "\x00";
+    }
+    $plen = strlen($password);
+    $ppos = 0;
+    $ctx  = hash_init($hashAlgo);
+    $done = 0;
+    while ($done < 1048576) {
+        $chunk = '';
+        $need  = min(64, 1048576 - $done);
+        while (strlen($chunk) < $need) {
+            $avail = $plen - $ppos;
+            $take  = min($avail, $need - strlen($chunk));
+            $chunk .= substr($password, $ppos, $take);
+            $ppos  = ($ppos + $take) % $plen;
+        }
+        hash_update($ctx, $chunk);
+        $done += $need;
+    }
+    $Ku  = hash_final($ctx, true);
+    $Kul = hash($hashAlgo, $Ku . $engineIdBin . $Ku, true);
+    if (count($cache) > 512) {
+        $cache = [];
+    }
+    return $cache[$ck] = $Kul;
+}
+
+/**
+ * RFC 3414 §3.3.3 — Verify USM authentication.
+ * Zeros the authParameters TLV in the raw packet, recomputes HMAC,
+ * and compares the truncated result with the value from the message.
+ */
+function snmpv3_verify_auth(
+    string $packet,
+    string $authParamsBin,
+    string $authPass,
+    string $engineIdBin,
+    string $authProto
+): bool {
+    $hashAlgo = snmpv3_hash_algo($authProto);
+    $truncLen = snmpv3_hmac_trunclen($authProto);
+    $authKey  = snmpv3_password_to_key($authPass, $engineIdBin, $hashAlgo);
+
+    $pLen     = strlen($authParamsBin);
+    $lenEnc   = $pLen < 128 ? chr($pLen) : ("\x81" . chr($pLen));
+    $needle   = "\x04" . $lenEnc . $authParamsBin;
+    $zeroed   = "\x04" . $lenEnc . str_repeat("\x00", $pLen);
+
+    $off = strpos($packet, $needle);
+    if ($off === false) {
+        daemon_log('DEBUG', 'SNMPv3: authParams TLV not found in packet (cannot authenticate)');
+        return false;
+    }
+    $modified = substr_replace($packet, $zeroed, $off, strlen($needle));
+    $hmac     = hash_hmac($hashAlgo, $modified, $authKey, true);
+
+    return hash_equals(substr($hmac, 0, $truncLen), $authParamsBin);
+}
+
+/**
+ * Decrypt SNMPv3 USM scoped PDU ciphertext.
+ * Supported ciphers: DES-CBC (RFC 3414), AES-128/192/256-CFB (RFC 3826 / draft-reeder).
+ * Note: DES requires OpenSSL legacy provider on OpenSSL 3.0+.
+ */
+function snmpv3_decrypt_pdu(
+    string $privProto,
+    string $privPass,
+    string $authProto,
+    string $engineIdBin,
+    int    $engineBoots,
+    int    $engineTime,
+    string $privParamsBin,
+    string $ciphertext
+): ?string {
+    $hashAlgo = snmpv3_hash_algo($authProto);
+    $privKey  = snmpv3_password_to_key($privPass, $engineIdBin, $hashAlgo);
+
+    switch (strtolower($privProto)) {
+        case 'des':
+        case 'des-cbc':
+            if (strlen($privKey) < 16 || strlen($privParamsBin) < 8) {
+                return null;
+            }
+            $desKey = substr($privKey, 0, 8);
+            $preIV  = substr($privKey, 8, 8);
+            $iv     = $preIV ^ substr($privParamsBin, 0, 8);
+            $plain  = @openssl_decrypt($ciphertext, 'des-cbc', $desKey,
+                OPENSSL_RAW_DATA | OPENSSL_NO_PADDING, $iv);
+            return $plain !== false ? $plain : null;
+
+        case 'aes':
+        case 'aes128':
+        case 'aes-128':
+            if (strlen($privKey) < 16 || strlen($privParamsBin) < 8) {
+                return null;
+            }
+            $aesKey = substr($privKey, 0, 16);
+            // IV = engineBoots(4B BE) || engineTime(4B BE) || privParams(8B)
+            $iv    = pack('NN', $engineBoots, $engineTime) . substr($privParamsBin, 0, 8);
+            $plain = @openssl_decrypt($ciphertext, 'aes-128-cfb', $aesKey,
+                OPENSSL_RAW_DATA | OPENSSL_NO_PADDING, $iv);
+            return $plain !== false ? $plain : null;
+
+        case 'aes192':
+        case 'aes-192':
+            if (strlen($privKey) < 24 || strlen($privParamsBin) < 8) {
+                return null;
+            }
+            $aesKey = substr($privKey, 0, 24);
+            $iv    = pack('NN', $engineBoots, $engineTime) . substr($privParamsBin, 0, 8);
+            $plain = @openssl_decrypt($ciphertext, 'aes-192-cfb', $aesKey,
+                OPENSSL_RAW_DATA | OPENSSL_NO_PADDING, $iv);
+            return $plain !== false ? $plain : null;
+
+        case 'aes256':
+        case 'aes-256':
+            if (strlen($privKey) < 32 || strlen($privParamsBin) < 8) {
+                return null;
+            }
+            $aesKey = substr($privKey, 0, 32);
+            $iv    = pack('NN', $engineBoots, $engineTime) . substr($privParamsBin, 0, 8);
+            $plain = @openssl_decrypt($ciphertext, 'aes-256-cfb', $aesKey,
+                OPENSSL_RAW_DATA | OPENSSL_NO_PADDING, $iv);
+            return $plain !== false ? $plain : null;
+
+        default:
+            daemon_log('WARNING', 'SNMPv3: unsupported privacy protocol: ' . $privProto);
+            return null;
+    }
+}
+
+/**
+ * Parse a raw SNMPv3 message, perform USM auth/decrypt, and return
+ * a normalised trap array (same shape as parse_snmp_trap).
+ */
+function parse_snmpv3_message(string $packet, string $sourceIp, array $v3users): ?array
+{
+    try {
+        $pos   = 0;
+        $outer = ber_read_tlv($packet, $pos);
+        if (!$outer || $outer['tag'] !== ASN_SEQUENCE) {
+            return null;
+        }
+        $ch = ber_children($outer['value']);
+        if (count($ch) < 4) {
+            return null;
+        }
+
+        // version = 3
+        if ($ch[0]['tag'] !== ASN_INTEGER || decode_integer($ch[0]['value']) !== 3) {
+            return null;
+        }
+
+        // msgGlobalData
+        if ($ch[1]['tag'] !== ASN_SEQUENCE) {
+            return null;
+        }
+        $gf = ber_children($ch[1]['value']);
+        if (count($gf) < 4) {
+            return null;
+        }
+        $flagByte = strlen($gf[2]['value']) > 0 ? ord($gf[2]['value'][0]) : 0;
+        $authFlag = ($flagByte & 0x01) !== 0;
+        $privFlag = ($flagByte & 0x02) !== 0;
+        // Only USM (msgSecurityModel = 3) is supported
+        if (decode_integer($gf[3]['value']) !== 3) {
+            daemon_log('DEBUG', 'SNMPv3: non-USM security model from ' . $sourceIp . ' — skipped');
+            return null;
+        }
+
+        // msgSecurityParameters — OCTET STRING wrapping BER-encoded USMSecurityParameters
+        if ($ch[2]['tag'] !== ASN_OCTETSTR) {
+            return null;
+        }
+        $spPos = 0;
+        $spSeq = ber_read_tlv($ch[2]['value'], $spPos);
+        if (!$spSeq || $spSeq['tag'] !== ASN_SEQUENCE) {
+            return null;
+        }
+        $sf = ber_children($spSeq['value']);
+        if (count($sf) < 6) {
+            return null;
+        }
+        $engineIdBin   = $sf[0]['value'];
+        $engineBoots   = decode_integer($sf[1]['value']);
+        $engineTime    = decode_integer($sf[2]['value']);
+        $userName      = $sf[3]['value'];
+        $authParamsBin = $sf[4]['value'];
+        $privParamsBin = $sf[5]['value'];
+
+        // Find user; fall back to accept-any mode for unknown users if configured
+        if (!isset($v3users[$userName])) {
+            if (isset($v3users["\0accept_any"])) {
+                if ($privFlag) {
+                    // Cannot decrypt without credentials — drop encrypted traps from unknown users
+                    daemon_log('DEBUG', "SNMPv3: dropping encrypted trap from unknown user '{$userName}' (accept_any cannot decrypt)");
+                    return null;
+                }
+                daemon_log('DEBUG', "SNMPv3: accepting unknown user '{$userName}' from {$sourceIp} (accept_any mode)");
+                $user     = ['auth_proto' => '', 'auth_pass' => '', 'priv_proto' => '', 'priv_pass' => ''];
+                $authFlag = false; // cannot verify without credentials
+            } else {
+                daemon_log('DEBUG', "SNMPv3: unknown user '{$userName}' from {$sourceIp}");
+                return null;
+            }
+        } else {
+            $user = $v3users[$userName];
+        }
+
+        // Authenticate
+        if ($authFlag) {
+            if (empty($user['auth_proto']) || empty($user['auth_pass'])) {
+                daemon_log('DEBUG', "SNMPv3: auth required but no credentials configured for '{$userName}'");
+                return null;
+            }
+            if (!snmpv3_verify_auth($packet, $authParamsBin,
+                                     $user['auth_pass'], $engineIdBin, $user['auth_proto'])) {
+                daemon_log('WARNING', "SNMPv3: authentication failed for user '{$userName}' from {$sourceIp}");
+                return null;
+            }
+        }
+
+        // Decrypt scoped PDU (or use as-is for noPriv)
+        if ($privFlag) {
+            if ($ch[3]['tag'] !== ASN_OCTETSTR) {
+                return null;
+            }
+            if (empty($user['priv_proto']) || empty($user['priv_pass'])) {
+                daemon_log('DEBUG', "SNMPv3: privacy required but not configured for '{$userName}'");
+                return null;
+            }
+            $plain = snmpv3_decrypt_pdu(
+                $user['priv_proto'], $user['priv_pass'],
+                $user['auth_proto'] ?: 'sha', $engineIdBin,
+                $engineBoots, $engineTime,
+                $privParamsBin, $ch[3]['value']
+            );
+            if ($plain === null) {
+                daemon_log('WARNING', "SNMPv3: decryption failed for user '{$userName}' from {$sourceIp}");
+                return null;
+            }
+            $pduPos   = 0;
+            $scopeSeq = ber_read_tlv($plain, $pduPos);
+        } else {
+            if ($ch[3]['tag'] !== ASN_SEQUENCE) {
+                return null;
+            }
+            $scopeSeq = $ch[3];
+        }
+
+        if (!$scopeSeq || $scopeSeq['tag'] !== ASN_SEQUENCE) {
+            return null;
+        }
+
+        // ScopedPdu: contextEngineID (0), contextName (1), PDU (2)
+        $sf2 = ber_children($scopeSeq['value']);
+        if (count($sf2) < 3) {
+            return null;
+        }
+        $pduTlv = $sf2[2];
+
+        $now = gmdate('Y-m-d H:i:s.') . sprintf('%03d', (int)(microtime(true) * 1000) % 1000);
+
+        // SNMPv2-style Trap-PDU (0xA7) or InformRequest (0xA6)
+        if ($pduTlv['tag'] === PDU_TRAP_V2 || $pduTlv['tag'] === 0xA6) {
+            $pduFields = ber_children($pduTlv['value']);
+            if (count($pduFields) < 4) {
+                return null;
+            }
+            $varbinds         = parse_varbinds($pduFields[3]['value']);
+            $trapOid          = '';
+            $filteredVarbinds = [];
+            foreach ($varbinds as $vb) {
+                if ($vb['oid'] === '1.3.6.1.2.1.1.3.0') {
+                    continue; // sysUpTime
+                }
+                if ($vb['oid'] === '1.3.6.1.6.3.1.1.4.1.0') {
+                    $trapOid = $vb['value'];
+                    continue;
+                }
+                $filteredVarbinds[] = $vb;
+            }
+            return [
+                'received_at'    => $now,
+                'host_address'   => $sourceIp,
+                'community'      => $userName,   // no community in SNMPv3; use username
+                'snmp_version'   => 3,
+                'trap_oid'       => $trapOid ?: 'unknown',
+                'enterprise_oid' => null,
+                'generic_trap'   => null,
+                'specific_trap'  => null,
+                'severity'       => 'info',
+                'varbinds'       => $filteredVarbinds,
+            ];
+        }
+
+        daemon_log('DEBUG', 'SNMPv3: unexpected PDU type 0x' . dechex($pduTlv['tag']) . ' from ' . $sourceIp);
+        return null;
+
+    } catch (\Throwable $e) {
+        daemon_log('DEBUG', 'SNMPv3 parse error from ' . $sourceIp . ': ' . $e->getMessage());
+        return null;
+    }
+}
+
+/**
+ * Parse a raw UDP payload as an SNMP trap packet.
+ * Returns a normalised trap array or null if the packet is not a recognisable trap.
+ */
+function parse_snmp_trap(string $packet, string $sourceIp, array $v3users = []): ?array
+{
+    if (strlen($packet) < 4) {
+        return null;
+    }
+    try {
+        $pos   = 0;
+        $outer = ber_read_tlv($packet, $pos);
+        if ($outer === null || $outer['tag'] !== ASN_SEQUENCE) {
+            return null;
+        }
+
+        $children = ber_children($outer['value']);
+        if (count($children) < 3) {
+            return null;
+        }
+
+        // version: INTEGER  (0=v1, 1=v2c, 3=v3)
+        if ($children[0]['tag'] !== ASN_INTEGER) {
+            return null;
+        }
+        $version = decode_integer($children[0]['value']);
+
+        // Route SNMPv3 to the USM parser
+        if ($version === 3) {
+            if (!empty($v3users)) {
+                return parse_snmpv3_message($packet, $sourceIp, $v3users);
+            }
+            daemon_log('DEBUG', "SNMPv3 trap from {$sourceIp} ignored (no [snmpv3] users configured)");
+            return null;
+        }
+
+        // community: OctetString
+        if ($children[1]['tag'] !== ASN_OCTETSTR) {
+            return null;
+        }
+        $community = $children[1]['value'];
+
+        $pdu = $children[2];
+        $now = gmdate('Y-m-d H:i:s.') . sprintf('%03d', (int)(microtime(true) * 1000) % 1000);
+
+        // ---- SNMPv1 Trap-PDU ------------------------------------------------
+        if ($version === 0 && $pdu['tag'] === PDU_TRAP_V1) {
+            $pduFields = ber_children($pdu['value']);
+            if (count($pduFields) < 6) {
+                return null;
+            }
+            $enterprise   = decode_oid($pduFields[0]['value']);
+            $genericTrap  = decode_integer($pduFields[2]['value']);
+            $specificTrap = decode_integer($pduFields[3]['value']);
+            $varbinds     = parse_varbinds($pduFields[5]['value']);
+
+            // Build trap OID: enterprise-specific (generic=6) → enterprise.0.specific
+            if ($genericTrap === 6) {
+                $trapOid = $enterprise . '.0.' . $specificTrap;
+            } else {
+                $genericMap = [
+                    0 => '1.3.6.1.6.3.1.1.5.1',  // coldStart
+                    1 => '1.3.6.1.6.3.1.1.5.2',  // warmStart
+                    2 => '1.3.6.1.6.3.1.1.5.3',  // linkDown
+                    3 => '1.3.6.1.6.3.1.1.5.4',  // linkUp
+                    4 => '1.3.6.1.6.3.1.1.5.5',  // authenticationFailure
+                    5 => '1.3.6.1.6.3.1.1.5.6',  // egpNeighborLoss
+                ];
+                $trapOid = $genericMap[$genericTrap] ?? ($enterprise . '.0.' . $genericTrap);
+            }
+
+            return [
+                'received_at'    => $now,
+                'host_address'   => $sourceIp,
+                'community'      => $community,
+                'snmp_version'   => 1,
+                'trap_oid'       => $trapOid,
+                'enterprise_oid' => $enterprise,
+                'generic_trap'   => $genericTrap,
+                'specific_trap'  => $specificTrap,
+                'severity'       => 'info',
+                'varbinds'       => $varbinds,
+            ];
+        }
+
+        // ---- SNMPv2c Trap-PDU -----------------------------------------------
+        if ($version === 1 && $pdu['tag'] === PDU_TRAP_V2) {
+            $pduFields = ber_children($pdu['value']);
+            // pduFields[0]=requestId, [1]=errorStatus, [2]=errorIndex, [3]=varbindList
+            if (count($pduFields) < 4) {
+                return null;
+            }
+            $varbinds = parse_varbinds($pduFields[3]['value']);
+
+            $trapOid          = '';
+            $filteredVarbinds = [];
+            foreach ($varbinds as $vb) {
+                if ($vb['oid'] === '1.3.6.1.2.1.1.3.0') {
+                    continue;  // sysUpTime.0 — skip
+                }
+                if ($vb['oid'] === '1.3.6.1.6.3.1.1.4.1.0') {
+                    $trapOid = $vb['value'];  // snmpTrapOID.0 value = the trap OID
+                    continue;
+                }
+                $filteredVarbinds[] = $vb;
+            }
+
+            return [
+                'received_at'    => $now,
+                'host_address'   => $sourceIp,
+                'community'      => $community,
+                'snmp_version'   => 2,
+                'trap_oid'       => $trapOid ?: 'unknown',
+                'enterprise_oid' => null,
+                'generic_trap'   => null,
+                'specific_trap'  => null,
+                'severity'       => 'info',
+                'varbinds'       => $filteredVarbinds,
+            ];
+        }
+
+        return null;  // Not a trap PDU we handle
+
+    } catch (\Throwable $e) {
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+$DEFAULTS = [
+    'daemon' => [
+        'listen_address'        => '0.0.0.0',
+        'listen_port'           => '162',
+        'pid_file'              => '/var/run/snmptraps-daemon.pid',
+        'log_file'              => '/var/log/icingaweb2/snmptraps-daemon.log',
+        'log_level'             => 'INFO',
+        'user'                  => 'icinga',
+        'group'                 => 'icinga',
+        'filter_reload_interval'=> '10',
+        'resolve_hostnames'     => '0',
+    ],
+    'database' => [
+        'type'     => 'mysql',
+        'host'     => 'localhost',
+        'port'     => '3306',
+        'dbname'   => 'icingaweb2',
+        'username' => 'icingaweb2',
+        'password' => '',
+        'socket'   => '',
+        'charset'  => 'utf8mb4',
+    ],
+    // SNMPv3 users — format:  username = authproto:authpassword:privproto:privpassword
+    //                      or: username = authproto:authpassword   (authNoPriv)
+    //                      or: username = noauth                   (noAuthNoPriv)
+    // Auth protocols:  md5, sha (sha1), sha256, sha384, sha512
+    // Priv protocols:  des, aes (aes128), aes192, aes256
+    'snmpv3' => [],
+    'housekeeping' => [
+        'retention_days'              => '90',
+        'retention_acknowledged_days' => '30',
+        'auto_ack_hours'              => '0',
+    ],
+];
+
+function load_config(string $path): array
+{
+    global $DEFAULTS;
+    $cfg = $DEFAULTS;
+    if (!is_readable($path)) {
+        return $cfg;
+    }
+    $ini = parse_ini_file($path, true, INI_SCANNER_RAW);
+    if ($ini === false) {
+        return $cfg;
+    }
+    foreach ($ini as $section => $values) {
+        foreach ($values as $k => $v) {
+            $cfg[$section][$k] = $v;
+        }
+    }
+
+    // Also merge settings from the web-UI-managed config.ini (same directory).
+    // config.ini values override daemon.conf so the UI always wins.
+    $moduleConfig = $path !== '' ? dirname($path) . '/config.ini' : '';
+    if ($moduleConfig !== '' && is_readable($moduleConfig)) {
+        $modIni = parse_ini_file($moduleConfig, true, INI_SCANNER_RAW);
+        if ($modIni !== false) {
+            // Daemon and housekeeping settings managed via the web UI
+            foreach ($modIni['daemon'] ?? [] as $k => $v) {
+                $cfg['daemon'][(string)$k] = (string)$v;
+            }
+            foreach ($modIni['housekeeping'] ?? [] as $k => $v) {
+                $cfg['housekeeping'][(string)$k] = (string)$v;
+            }
+            // SNMPv3 users
+            foreach ($modIni['snmpv3_users'] ?? [] as $username => $spec) {
+                $cfg['snmpv3'][(string)$username] = (string)$spec;
+            }
+            if (!empty($modIni['snmpv3']['accept_any']) && $modIni['snmpv3']['accept_any'] !== '0') {
+                $cfg['snmpv3']["\0accept_any"] = '1';
+            }
+        }
+    }
+
+    return $cfg;
+}
+
+/**
+ * Parse [snmpv3] config section into a username-keyed array.
+ * Each entry: ['auth_proto'=>..., 'auth_pass'=>..., 'priv_proto'=>..., 'priv_pass'=>...]
+ */
+function parse_v3users(array $cfg): array
+{
+    $users = [];
+    foreach ($cfg['snmpv3'] ?? [] as $username => $spec) {
+        $username = (string)$username;
+        // Reserved internal marker set by load_config when accept_any is enabled
+        if ($username === "\0accept_any") {
+            $users["\0accept_any"] = true;
+            continue;
+        }
+        $spec = trim((string)$spec);
+        if (strtolower($spec) === 'noauth') {
+            $users[$username] = ['auth_proto' => '', 'auth_pass' => '', 'priv_proto' => '', 'priv_pass' => ''];
+            continue;
+        }
+        $parts = array_map('trim', explode(':', $spec, 4));
+        $users[$username] = [
+            'auth_proto' => strtolower($parts[0] ?? ''),
+            'auth_pass'  => $parts[1] ?? '',
+            'priv_proto' => strtolower($parts[2] ?? ''),
+            'priv_pass'  => $parts[3] ?? '',
+        ];
+    }
+    return $users;
+}
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+$logLevel  = 'INFO';
+$logFh     = null;
+$logForeground = false;
+
+function daemon_log(string $level, string $msg): void
+{
+    global $logLevel, $logFh, $logForeground;
+    $levels = ['DEBUG' => 0, 'INFO' => 1, 'WARNING' => 2, 'ERROR' => 3, 'CRITICAL' => 4];
+    if (($levels[$level] ?? 1) < ($levels[$logLevel] ?? 1)) {
+        return;
+    }
+    $line = gmdate('Y-m-d H:i:s') . " {$level} {$msg}" . PHP_EOL;
+    if ($logForeground) {
+        echo $line;
+    } elseif ($logFh) {
+        fwrite($logFh, $line);
+        fflush($logFh);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Database
+// ---------------------------------------------------------------------------
+class DaemonDB
+{
+    private array $cfg;
+    private ?\PDO $pdo = null;
+
+    public function __construct(array $cfg)
+    {
+        $this->cfg = $cfg;
+    }
+
+    public function getType(): string
+    {
+        return strtolower($this->cfg['type'] ?? 'mysql');
+    }
+
+    public function connection(): \PDO
+    {
+        if ($this->pdo !== null) {
+            try {
+                $this->pdo->query('SELECT 1');
+                return $this->pdo;
+            } catch (\PDOException $e) {
+                $this->pdo = null;
+            }
+        }
+        return $this->pdo = $this->connect();
+    }
+
+    private function connect(): \PDO
+    {
+        $type   = $this->getType();
+        $host   = $this->cfg['host']     ?? 'localhost';
+        $port   = (int)($this->cfg['port']   ?? 3306);
+        $dbname = $this->cfg['dbname']   ?? 'icingaweb2';
+        $user   = $this->cfg['username'] ?? '';
+        $pass   = $this->cfg['password'] ?? '';
+        $socket = $this->cfg['socket']   ?? '';
+
+        if (in_array($type, ['mysql', 'mariadb'], true)) {
+            if ($socket !== '') {
+                $dsn = "mysql:unix_socket={$socket};dbname={$dbname};charset=utf8mb4";
+            } else {
+                $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
+            }
+        } else {
+            $dsn = "pgsql:host={$host};port={$port};dbname={$dbname}";
+        }
+
+        return new \PDO($dsn, $user, $pass, [
+            \PDO::ATTR_ERRMODE            => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+        ]);
+    }
+
+    public function fetchAll(string $sql, array $params = []): array
+    {
+        $stmt = $this->connection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    public function execute(string $sql, array $params = []): \PDOStatement
+    {
+        $stmt = $this->connection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt;
+    }
+
+    public function lastInsertId(): int
+    {
+        $type = $this->getType();
+        $pdo  = $this->connection();
+        if (in_array($type, ['mysql', 'mariadb'], true)) {
+            return (int) $pdo->lastInsertId();
+        }
+        return (int) $pdo->query('SELECT lastval()')->fetchColumn();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filter engine
+// ---------------------------------------------------------------------------
+class DaemonFilterEngine
+{
+    private array $rules      = [];
+    private float $lastReload = 0.0;
+    private DaemonDB $db;
+
+    public function __construct(DaemonDB $db)
+    {
+        $this->db = $db;
+    }
+
+    public function reload(): void
+    {
+        try {
+            $rows  = $this->db->fetchAll(
+                'SELECT name, action, action_param, conditions '
+                . 'FROM snmptrap_filter WHERE enabled = 1 ORDER BY priority ASC, id ASC'
+            );
+            $rules = [];
+            foreach ($rows as $row) {
+                $conds = $row['conditions'];
+                if (is_string($conds)) {
+                    $conds = json_decode($conds, true) ?? [];
+                }
+                $rules[] = [
+                    'name'         => $row['name'],
+                    'action'       => $row['action'],
+                    'action_param' => $row['action_param'],
+                    'conditions'   => $conds,
+                ];
+            }
+            $this->rules      = $rules;
+            $this->lastReload = microtime(true);
+            daemon_log('DEBUG', 'Filter rules reloaded: ' . count($rules) . ' rules');
+        } catch (\Throwable $e) {
+            daemon_log('WARNING', 'Filter reload failed: ' . $e->getMessage());
+        }
+    }
+
+    public function reloadIfStale(int $interval = 10): void
+    {
+        if (microtime(true) - $this->lastReload > $interval) {
+            $this->reload();
+        }
+    }
+
+    public function apply(array $trap): ?array
+    {
+        foreach ($this->rules as $rule) {
+            $conditions = $rule['conditions'] ?? [];
+            if (empty($conditions)) {
+                continue;
+            }
+            $allMatch = true;
+            foreach ($conditions as $cond) {
+                if (!$this->matchCondition($cond, $trap)) {
+                    $allMatch = false;
+                    break;
+                }
+            }
+            if (!$allMatch) {
+                continue;
+            }
+            $action = $rule['action'];
+            $param  = $rule['action_param'] ?? null;
+            daemon_log('DEBUG', 'Rule "' . $rule['name'] . '" matched trap from '
+                . ($trap['host_address'] ?? '?') . ' (action=' . $action . ')');
+            if ($action === 'drop') {
+                return null;
+            }
+            if ($action === 'accept') {
+                return $trap;
+            }
+            if ($action === 'set_severity' && $param) {
+                $trap['severity'] = $param;
+            }
+            if ($action === 'add_tag' && $param) {
+                $trap['tags'][] = $param;
+            }
+        }
+        return $trap;
+    }
+
+    private function matchCondition(array $cond, array $trap): bool
+    {
+        $field    = $cond['field']    ?? '';
+        $op       = $cond['operator'] ?? 'eq';
+        $expected = (string)($cond['value'] ?? '');
+
+        if ($field === 'varbind_oid') {
+            $values = array_column($trap['varbinds'] ?? [], 'oid');
+        } elseif ($field === 'varbind_value') {
+            $values = array_column($trap['varbinds'] ?? [], 'value');
+        } elseif ($field === 'snmpv3_user') {
+            $values = [(string)($trap['community'] ?? '')];
+        } else {
+            $values = [(string)($trap[$field] ?? '')];
+        }
+
+        foreach ($values as $actual) {
+            if ($this->test($op, (string)$actual, $expected)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function test(string $op, string $actual, string $expected): bool
+    {
+        switch ($op) {
+            case 'eq':         return $actual === $expected;
+            case 'ne':         return $actual !== $expected;
+            case 'contains':   return strpos($actual, $expected) !== false;
+            case 'startswith': return strncmp($actual, $expected, strlen($expected)) === 0;
+            case 'endswith':   return substr($actual, -strlen($expected)) === $expected;
+            case 'regex':
+                if ($expected === '') {
+                    return true;
+                }
+                $result = @preg_match('/' . $expected . '/i', $actual);
+                return $result === 1;
+            case 'lt':  return is_numeric($actual) && is_numeric($expected)
+                            && (float)$actual < (float)$expected;
+            case 'gt':  return is_numeric($actual) && is_numeric($expected)
+                            && (float)$actual > (float)$expected;
+            case 'lte': return is_numeric($actual) && is_numeric($expected)
+                            && (float)$actual <= (float)$expected;
+            case 'gte': return is_numeric($actual) && is_numeric($expected)
+                            && (float)$actual >= (float)$expected;
+            default:    return false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OID resolver
+// ---------------------------------------------------------------------------
+class DaemonOidResolver
+{
+    private array $overrides  = [];
+    private array $oidMap     = [];
+    private float $lastReload = 0.0;
+    private DaemonDB $db;
+
+    // Well-known standard SNMP OIDs resolved without MIB uploads.
+    // These are merged into $oidMap on reload; DB entries take precedence.
+    private const BUILTIN_OIDS = [
+        // SNMPv2-MIB / RFC1213 — system group
+        '1.3.6.1.2.1.1.1'  => 'sysDescr',
+        '1.3.6.1.2.1.1.2'  => 'sysObjectID',
+        '1.3.6.1.2.1.1.3'  => 'sysUpTime',
+        '1.3.6.1.2.1.1.4'  => 'sysContact',
+        '1.3.6.1.2.1.1.5'  => 'sysName',
+        '1.3.6.1.2.1.1.6'  => 'sysLocation',
+        '1.3.6.1.2.1.1.7'  => 'sysServices',
+        // SNMPv2-MIB — trap infrastructure
+        '1.3.6.1.6.3.1.1.4.1'  => 'snmpTrapOID',
+        '1.3.6.1.6.3.1.1.4.3'  => 'snmpTrapEnterprise',
+        '1.3.6.1.6.3.18.1.3'   => 'snmpTrapAddress',
+        '1.3.6.1.6.3.18.1.4'   => 'snmpTrapCommunity',
+        // SNMPv2-MIB — standard trap types
+        '1.3.6.1.6.3.1.1.5.1'  => 'coldStart',
+        '1.3.6.1.6.3.1.1.5.2'  => 'warmStart',
+        '1.3.6.1.6.3.1.1.5.3'  => 'linkDown',
+        '1.3.6.1.6.3.1.1.5.4'  => 'linkUp',
+        '1.3.6.1.6.3.1.1.5.5'  => 'authenticationFailure',
+        '1.3.6.1.6.3.1.1.5.6'  => 'egpNeighborLoss',
+        // IF-MIB — ifTable
+        '1.3.6.1.2.1.2.1'      => 'ifNumber',
+        '1.3.6.1.2.1.2.2.1.1'  => 'ifIndex',
+        '1.3.6.1.2.1.2.2.1.2'  => 'ifDescr',
+        '1.3.6.1.2.1.2.2.1.3'  => 'ifType',
+        '1.3.6.1.2.1.2.2.1.4'  => 'ifMtu',
+        '1.3.6.1.2.1.2.2.1.5'  => 'ifSpeed',
+        '1.3.6.1.2.1.2.2.1.6'  => 'ifPhysAddress',
+        '1.3.6.1.2.1.2.2.1.7'  => 'ifAdminStatus',
+        '1.3.6.1.2.1.2.2.1.8'  => 'ifOperStatus',
+        '1.3.6.1.2.1.2.2.1.9'  => 'ifLastChange',
+        '1.3.6.1.2.1.2.2.1.10' => 'ifInOctets',
+        '1.3.6.1.2.1.2.2.1.16' => 'ifOutOctets',
+        // IF-MIB — ifXTable (high-capacity)
+        '1.3.6.1.2.1.31.1.1.1.1'  => 'ifName',
+        '1.3.6.1.2.1.31.1.1.1.6'  => 'ifHCInOctets',
+        '1.3.6.1.2.1.31.1.1.1.10' => 'ifHCOutOctets',
+        '1.3.6.1.2.1.31.1.1.1.15' => 'ifHighSpeed',
+        '1.3.6.1.2.1.31.1.1.1.18' => 'ifAlias',
+        // IP-MIB
+        '1.3.6.1.2.1.4.1'       => 'ipForwarding',
+        '1.3.6.1.2.1.4.3'       => 'ipInReceives',
+        '1.3.6.1.2.1.4.20.1.1'  => 'ipAdEntAddr',
+        '1.3.6.1.2.1.4.20.1.3'  => 'ipAdEntNetMask',
+        // HOST-RESOURCES-MIB (hrSystem, hrStorage, hrDevice)
+        '1.3.6.1.2.1.25.1.1'      => 'hrSystemUptime',
+        '1.3.6.1.2.1.25.1.6'      => 'hrSystemNumUsers',
+        '1.3.6.1.2.1.25.1.7'      => 'hrSystemProcesses',
+        '1.3.6.1.2.1.25.2.3.1.2'  => 'hrStorageDescr',
+        '1.3.6.1.2.1.25.2.3.1.4'  => 'hrStorageAllocationUnits',
+        '1.3.6.1.2.1.25.2.3.1.5'  => 'hrStorageSize',
+        '1.3.6.1.2.1.25.2.3.1.6'  => 'hrStorageUsed',
+        '1.3.6.1.2.1.25.3.2.1.2'  => 'hrDeviceDescr',
+        '1.3.6.1.2.1.25.3.2.1.5'  => 'hrDeviceStatus',
+        '1.3.6.1.2.1.25.3.3.1.2'  => 'hrProcessorLoad',
+        // ENTITY-MIB
+        '1.3.6.1.2.1.47.1.1.1.1.2'  => 'entPhysicalDescr',
+        '1.3.6.1.2.1.47.1.1.1.1.5'  => 'entPhysicalClass',
+        '1.3.6.1.2.1.47.1.1.1.1.7'  => 'entPhysicalName',
+        '1.3.6.1.2.1.47.1.1.1.1.11' => 'entPhysicalSerialNum',
+        '1.3.6.1.2.1.47.1.1.1.1.13' => 'entPhysicalModelName',
+        '1.3.6.1.2.1.47.2.0.1'      => 'entConfigChange',
+        // LLDP-MIB (IEEE 802.1AB — 1.0.8802.1.1.2)
+        '1.0.8802.1.1.2.1.3.1'     => 'lldpLocChassisIdSubtype',
+        '1.0.8802.1.1.2.1.3.2'     => 'lldpLocChassisId',
+        '1.0.8802.1.1.2.1.3.3'     => 'lldpLocSysName',
+        '1.0.8802.1.1.2.1.3.4'     => 'lldpLocSysDesc',
+        '1.0.8802.1.1.2.1.4.1.1.4' => 'lldpRemChassisId',
+        '1.0.8802.1.1.2.1.4.1.1.7' => 'lldpRemPortId',
+        '1.0.8802.1.1.2.1.4.1.1.9' => 'lldpRemSysName',
+        '1.0.8802.1.1.2.0.0.1'     => 'lldpRemTablesChange',
+        // BGP4-MIB
+        '1.3.6.1.2.1.15.3.1.2'  => 'bgpPeerState',
+        '1.3.6.1.2.1.15.3.1.14' => 'bgpPeerLastError',
+        '1.3.6.1.2.1.15.7'      => 'bgpEstablished',
+        '1.3.6.1.2.1.15.8'      => 'bgpBackwardTransition',
+        // OSPF-MIB
+        '1.3.6.1.2.1.14.1.1'    => 'ospfRouterId',
+        '1.3.6.1.2.1.14.16.2.1' => 'ospfIfStateChange',
+        '1.3.6.1.2.1.14.16.2.2' => 'ospfVirtIfStateChange',
+        '1.3.6.1.2.1.14.16.2.3' => 'ospfNbrStateChange',
+        '1.3.6.1.2.1.14.16.2.8' => 'ospfIfAuthFailure',
+        // NOTIFICATION-LOG-MIB
+        '1.3.6.1.2.1.92.1.3.1.6' => 'nlmLogVariableOID',
+        '1.3.6.1.2.1.92.1.3.1.7' => 'nlmLogVariableValueType',
+        // UPS-MIB (RFC 1628)
+        '1.3.6.1.2.1.33.1.6.3.1' => 'upsAlarmDescr',
+        '1.3.6.1.2.1.33.2.1'     => 'upsBasicIdentModel',
+        '1.3.6.1.2.1.33.2.2'     => 'upsBasicIdentAgentSoftwareVersion',
+        // DISMAN-EVENT-MIB
+        '1.3.6.1.2.1.88.2.0.1'  => 'mteTriggerFired',
+        '1.3.6.1.2.1.88.2.0.2'  => 'mteTriggerRising',
+        '1.3.6.1.2.1.88.2.0.3'  => 'mteTriggerFalling',
+    ];
+
+    public function __construct(DaemonDB $db)
+    {
+        $this->db = $db;
+    }
+
+    private function reloadIfStale(): void
+    {
+        if (microtime(true) - $this->lastReload < 300.0) {
+            return;
+        }
+        try {
+            $overrides = [];
+            foreach ($this->db->fetchAll(
+                'SELECT oid, display_name, severity, severity_rules, message_template FROM snmptrap_oid_override'
+            ) as $row) {
+                if ($row['severity_rules'] !== null) {
+                    $decoded = @json_decode((string)$row['severity_rules'], true);
+                    $row['severity_rules'] = is_array($decoded) ? $decoded : null;
+                }
+                $overrides[$row['oid']] = $row;
+            }
+            // Builtins merged first so DB entries always take precedence
+            $map = self::BUILTIN_OIDS;
+            foreach ($this->db->fetchAll('SELECT oid, name FROM snmptrap_oid_map') as $row) {
+                $map[$row['oid']] = $row['name'];
+            }
+            $this->overrides  = $overrides;
+            $this->oidMap     = $map;
+            $this->lastReload = microtime(true);
+        } catch (\Throwable $e) {
+            daemon_log('WARNING', 'OID cache reload failed: ' . $e->getMessage());
+        }
+    }
+
+    /** Returns [displayName, severityOverride|null, messageTemplate|null, severityRules|null] */
+    public function resolve(string $oid): array
+    {
+        $this->reloadIfStale();
+        foreach ([$oid, str_ends_with($oid, '.0') ? substr($oid, 0, -2) : null] as $lookup) {
+            if ($lookup === null) continue;
+            if (isset($this->overrides[$lookup])) {
+                $e = $this->overrides[$lookup];
+                return [
+                    $e['display_name'],
+                    $e['severity'] ?: null,
+                    $e['message_template'] ?: null,
+                    $e['severity_rules'] ?: null,
+                ];
+            }
+            if (isset($this->oidMap[$lookup])) {
+                return [$this->oidMap[$lookup], null, null, null];
+            }
+        }
+        return [$oid, null, null, null];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trap writer
+// ---------------------------------------------------------------------------
+class DaemonTrapWriter
+{
+    private DaemonDB $db;
+
+    public function __construct(DaemonDB $db)
+    {
+        $this->db = $db;
+    }
+
+    public function write(array $trap): ?int
+    {
+        try {
+            $pdo = $this->db->connection();
+            $pdo->beginTransaction();
+
+            $stmt = $pdo->prepare(
+                'INSERT INTO snmptrap '
+                . '(received_at, host_address, host_name, community, snmp_version, '
+                . ' trap_oid, trap_name, enterprise_oid, generic_trap, specific_trap, severity, message) '
+                . 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
+            );
+            $stmt->execute([
+                $trap['received_at'],
+                $trap['host_address'],
+                $trap['host_name']     ?? null,
+                $trap['community'],
+                (int)($trap['snmp_version'] ?? 2),
+                $trap['trap_oid'],
+                $trap['trap_name']     ?? null,
+                $trap['enterprise_oid'] ?? null,
+                isset($trap['generic_trap'])  ? (int)$trap['generic_trap']  : null,
+                isset($trap['specific_trap']) ? (int)$trap['specific_trap'] : null,
+                $trap['severity']      ?? 'info',
+                $trap['message']       ?? null,
+            ]);
+
+            $trapId = (int) $pdo->lastInsertId();
+
+            foreach ($trap['varbinds'] ?? [] as $pos => $vb) {
+                $stmt2 = $pdo->prepare(
+                    'INSERT INTO snmptrap_varbind '
+                    . '(trap_id, position, oid, oid_name, value, value_type) '
+                    . 'VALUES (?,?,?,?,?,?)'
+                );
+                $stmt2->execute([
+                    $trapId,
+                    (int)$pos,
+                    $vb['oid']        ?? '',
+                    $vb['oid_name']   ?? null,
+                    $vb['value']      ?? null,
+                    $vb['value_type'] ?? null,
+                ]);
+            }
+
+            $pdo->commit();
+            return $trapId;
+        } catch (\Throwable $e) {
+            try {
+                $pdo->rollBack();
+            } catch (\Throwable $_) {}
+            daemon_log('ERROR', 'DB write failed: ' . $e->getMessage());
+            return null;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trap processor — resolve → filter → render → write
+// ---------------------------------------------------------------------------
+function render_message(array $trap, ?string $template): string
+{
+    if (!$template) {
+        $varbinds = $trap['varbinds'] ?? [];
+        if (!empty($varbinds)) {
+            $parts = [];
+            foreach (array_slice($varbinds, 0, 5) as $vb) {
+                $parts[] = ($vb['oid_name'] ?: $vb['oid']) . ': ' . $vb['value'];
+            }
+            return implode('; ', $parts) . (count($varbinds) > 5 ? '...' : '');
+        }
+        return $trap['trap_name'] ?: ($trap['trap_oid'] ?? '');
+    }
+
+    $msg  = $template;
+    $msg  = str_replace('{host_address}', $trap['host_address'] ?? '', $msg);
+    $msg  = str_replace('{host_name}',    $trap['host_name']    ?? $trap['host_address'] ?? '', $msg);
+    $msg  = str_replace('{trap_name}',    $trap['trap_name']    ?? $trap['trap_oid'] ?? '', $msg);
+    $msg  = str_replace('{trap_oid}',     $trap['trap_oid']     ?? '', $msg);
+    $msg  = str_replace('{severity}',     $trap['severity']     ?? '', $msg);
+    $msg  = str_replace('{community}',    $trap['community']    ?? '', $msg);
+    $msg  = str_replace('{snmp_version}', (string)($trap['snmp_version'] ?? ''), $msg);
+    $varbinds = $trap['varbinds'] ?? [];
+    // snmptt-style positional substitutions: $* = all values, $N = Nth varbind value (1-based)
+    $allValues = array_map(fn($vb) => $vb['value'] ?? '', $varbinds);
+    $msg = str_replace('$*', implode(' ', $allValues), $msg);
+    foreach ($varbinds as $i => $vb) {
+        $msg = str_replace('$' . ($i + 1),               $vb['value'] ?? '',              $msg);
+        $msg = str_replace("{varbind[{$i}].value}",       $vb['value'] ?? '',              $msg);
+        $msg = str_replace("{varbind[{$i}].name}",        $vb['oid_name'] ?: $vb['oid'],  $msg);
+        $msg = str_replace("{varbind[{$vb['oid']}]}",     $vb['value'] ?? '',              $msg);
+    }
+    return $msg;
+}
+
+function test_vb_value(string $op, string $actual, string $expected): bool
+{
+    return match ($op) {
+        'eq'         => $actual === $expected,
+        'ne'         => $actual !== $expected,
+        'gt'         => is_numeric($actual) && is_numeric($expected) && (float)$actual >  (float)$expected,
+        'lt'         => is_numeric($actual) && is_numeric($expected) && (float)$actual <  (float)$expected,
+        'gte'        => is_numeric($actual) && is_numeric($expected) && (float)$actual >= (float)$expected,
+        'lte'        => is_numeric($actual) && is_numeric($expected) && (float)$actual <= (float)$expected,
+        'contains'   => str_contains($actual, $expected),
+        'startswith' => str_starts_with($actual, $expected),
+        'endswith'   => str_ends_with($actual, $expected),
+        'regex'      => @preg_match('/' . str_replace('/', '\\/', $expected) . '/', $actual) === 1,
+        default      => false,
+    };
+}
+
+function evaluate_severity_rules(array $rules, array $varbinds): ?string
+{
+    // Build lookup with and without leading dot, by name, and positional
+    $vbByOid = [];
+    foreach ($varbinds as $i => $vb) {
+        $oid = ltrim((string)($vb['oid'] ?? ''), '.');
+        $vbByOid[$oid]           = (string)($vb['value'] ?? '');
+        $vbByOid['.' . $oid]     = (string)($vb['value'] ?? '');
+        $vbByOid['$' . ($i + 1)] = (string)($vb['value'] ?? '');
+        if (!empty($vb['oid_name'])) {
+            $vbByOid[$vb['oid_name']] = (string)($vb['value'] ?? '');
+        }
+    }
+
+    foreach ($rules as $rule) {
+        // --- New format: {severity, logic, conditions:[{field,op,value}]} ---
+        if (array_key_exists('conditions', $rule)) {
+            $conditions = (array)($rule['conditions'] ?? []);
+            if (empty($conditions)) {
+                return $rule['severity'] ?: null;
+            }
+            $logic   = strtoupper($rule['logic'] ?? 'AND');
+            $results = [];
+            foreach ($conditions as $cond) {
+                $field  = ltrim(trim($cond['field'] ?? ''), '.');
+                $actual = $vbByOid[$field] ?? $vbByOid['.' . $field] ?? null;
+                if ($actual === null) {
+                    $results[] = false;
+                } else {
+                    $results[] = test_vb_value(
+                        $cond['op']    ?? 'eq',
+                        $actual,
+                        (string)($cond['value'] ?? '')
+                    );
+                }
+            }
+            $matched = ($logic === 'OR')
+                ? in_array(true, $results, true)
+                : !in_array(false, $results, true);
+            if ($matched) {
+                return $rule['severity'] ?: null;
+            }
+        }
+        // --- Old format (backward compat): {varbind_oid, op, value, severity} ---
+        else {
+            $vbOid = ltrim(trim($rule['varbind_oid'] ?? ''), '.');
+            if ($vbOid === '') {
+                return $rule['severity'] ?: null;
+            }
+            $actual = $vbByOid[$vbOid] ?? $vbByOid['.' . $vbOid] ?? null;
+            if ($actual === null) {
+                continue;
+            }
+            if (test_vb_value($rule['op'] ?? 'eq', $actual, (string)($rule['value'] ?? ''))) {
+                return $rule['severity'] ?: null;
+            }
+        }
+    }
+    return null;
+}
+
+function process_trap(
+    array $rawTrap,
+    DaemonFilterEngine $filters,
+    DaemonOidResolver  $resolver,
+    DaemonTrapWriter   $writer,
+    bool               $resolveHostnames
+): void {
+    $oid = $rawTrap['trap_oid'] ?? '';
+    [$trapName, $sevOverride, $msgTemplate, $sevRules] = $resolver->resolve($oid);
+
+    $hostIp   = $rawTrap['host_address'] ?? '';
+    $hostName = null;
+    if ($resolveHostnames && $hostIp) {
+        $hostName = @gethostbyaddr($hostIp) ?: null;
+        if ($hostName === $hostIp) {
+            $hostName = null;
+        }
+    }
+
+    // Resolve varbind OID names
+    $varbinds = [];
+    foreach ($rawTrap['varbinds'] ?? [] as $vb) {
+        [$vbName] = $resolver->resolve($vb['oid'] ?? '');
+        $varbinds[] = array_merge($vb, ['oid_name' => ($vbName !== $vb['oid']) ? $vbName : null]);
+    }
+
+    $severity = $sevOverride ?? $rawTrap['severity'] ?? 'info';
+    if (!empty($sevRules)) {
+        $ruleSev = evaluate_severity_rules($sevRules, $varbinds);
+        if ($ruleSev !== null) {
+            $severity = $ruleSev;
+        }
+    }
+
+    $trap = [
+        'received_at'    => $rawTrap['received_at'],
+        'host_address'   => $hostIp,
+        'host_name'      => $hostName,
+        'community'      => $rawTrap['community'],
+        'snmp_version'   => $rawTrap['snmp_version'],
+        'trap_oid'       => $oid,
+        'trap_name'      => $trapName,
+        'enterprise_oid' => $rawTrap['enterprise_oid'] ?? null,
+        'generic_trap'   => $rawTrap['generic_trap']   ?? null,
+        'specific_trap'  => $rawTrap['specific_trap']  ?? null,
+        'severity'       => $severity,
+        'varbinds'       => $varbinds,
+    ];
+
+    // Apply filter rules
+    $trap = $filters->apply($trap);
+    if ($trap === null) {
+        daemon_log('DEBUG', 'Trap from ' . $hostIp . ' (OID ' . $oid . ') dropped by filter');
+        return;
+    }
+
+    $trap['message'] = render_message($trap, $msgTemplate);
+
+    $trapId = $writer->write($trap);
+    if ($trapId !== null) {
+        daemon_log('INFO', 'Trap #' . $trapId . ' stored: '
+            . ($trap['trap_name'] ?: $oid)
+            . ' from ' . $hostIp
+            . ' (severity=' . $trap['severity'] . ')');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PID file helpers
+// ---------------------------------------------------------------------------
+function write_pid(string $path): void
+{
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, true);
+    }
+    @file_put_contents($path, (string) getmypid());
+}
+
+function remove_pid(string $path): void
+{
+    @unlink($path);
+}
+
+// ---------------------------------------------------------------------------
+// Privilege drop
+// ---------------------------------------------------------------------------
+function drop_privileges(string $user, string $group): void
+{
+    if (!function_exists('posix_setuid') || posix_getuid() !== 0) {
+        return;
+    }
+    $gInfo = posix_getgrnam($group);
+    $uInfo = posix_getpwnam($user);
+    if (!$gInfo || !$uInfo) {
+        daemon_log('ERROR', "Cannot drop privileges: user '{$user}' or group '{$group}' not found");
+        exit(1);
+    }
+    if (function_exists('posix_initgroups')) {
+        posix_initgroups($uInfo['name'], $gInfo['gid']);
+    }
+    posix_setgid($gInfo['gid']);
+    posix_setuid($uInfo['uid']);
+    daemon_log('INFO', "Dropped privileges to {$user}:{$group} ({$uInfo['uid']}:{$gInfo['gid']})");
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parsing
+// ---------------------------------------------------------------------------
+$args       = [];
+$argv_copy  = array_slice($argv ?? [], 1);
+while ($argv_copy) {
+    $a = array_shift($argv_copy);
+    if ($a === '--config' || $a === '-c') {
+        $args['config'] = array_shift($argv_copy) ?? '';
+    } elseif (strpos($a, '--config=') === 0) {
+        $args['config'] = substr($a, 9);
+    } elseif ($a === '--foreground' || $a === '-f') {
+        $args['foreground'] = true;
+    } elseif ($a === '--version') {
+        echo "snmptraps-daemon.php 1.0.0\n";
+        exit(0);
+    } elseif ($a === '--help' || $a === '-h') {
+        echo "Usage: php snmptraps-daemon.php [--config /path/to/daemon.conf] [--foreground]\n";
+        exit(0);
+    }
+}
+
+$configPath    = $args['config']     ?? '/etc/icingaweb2/modules/snmptraps/daemon.conf';
+$foreground    = $args['foreground'] ?? false;
+
+// ---------------------------------------------------------------------------
+// Load config and set up logging
+// ---------------------------------------------------------------------------
+$cfg = load_config($configPath);
+
+$logLevel      = strtoupper($cfg['daemon']['log_level'] ?? 'INFO');
+$logForeground = $foreground;
+
+if (!$foreground) {
+    $logFile = $cfg['daemon']['log_file'] ?? '/var/log/icingaweb2/snmptraps-daemon.log';
+    $logDir  = dirname($logFile);
+    if (!is_dir($logDir)) {
+        @mkdir($logDir, 0755, true);
+    }
+    $logFh = @fopen($logFile, 'a');
+    if ($logFh === false) {
+        $logFh         = null;
+        $logForeground = true;
+    }
+}
+
+daemon_log('INFO', 'Starting snmptraps-daemon.php (config: ' . $configPath . ')');
+
+// ---------------------------------------------------------------------------
+// Connect database and initialise components
+// ---------------------------------------------------------------------------
+$db = new DaemonDB($cfg['database']);
+try {
+    $db->connection();
+    daemon_log('INFO', 'Database connected');
+} catch (\Throwable $e) {
+    daemon_log('CRITICAL', 'Cannot connect to database: ' . $e->getMessage());
+    exit(1);
+}
+
+$filters  = new DaemonFilterEngine($db);
+$resolver = new DaemonOidResolver($db);
+$writer   = new DaemonTrapWriter($db);
+$filters->reload();
+
+$v3users = parse_v3users($cfg);
+$v3named = array_filter(array_keys($v3users), fn($k) => $k !== "\0accept_any");
+if (!empty($v3named)) {
+    daemon_log('INFO', 'SNMPv3 users: ' . implode(', ', $v3named));
+}
+if (isset($v3users["\0accept_any"])) {
+    daemon_log('INFO', 'SNMPv3 accept_any mode enabled (unauthenticated traps accepted)');
+}
+
+// config.ini path for live reload — mtime is set AFTER privilege drop below
+$moduleConfigPath = $configPath !== '' ? dirname($configPath) . '/config.ini' : '';
+$configIniMtime   = 0; // initialised after drop_privileges() with daemon-user permissions
+
+$resolveHostnames = (bool)(int)($cfg['daemon']['resolve_hostnames'] ?? 0);
+$filterInterval   = (int)($cfg['daemon']['filter_reload_interval']  ?? 10);
+$autoAckHours     = (int)($cfg['housekeeping']['auto_ack_hours']              ?? 0);
+$retDays          = (int)($cfg['housekeeping']['retention_days']              ?? 0);
+$ackRetDays       = (int)($cfg['housekeeping']['retention_acknowledged_days'] ?? 0);
+$lastHousekeeping = 0;
+$housekeepingInterval = 900; // run every 15 minutes
+$listenAddr       = $cfg['daemon']['listen_address'] ?? '0.0.0.0';
+$listenPort       = (int)($cfg['daemon']['listen_port'] ?? 162);
+$pidFile          = $cfg['daemon']['pid_file'] ?? '/var/run/snmptraps-daemon.pid';
+$daemonUser       = $cfg['daemon']['user']  ?? 'icinga';
+$daemonGroup      = $cfg['daemon']['group'] ?? 'icinga';
+
+// ---------------------------------------------------------------------------
+// Create UDP socket and bind (must be done as root for port 162)
+// ---------------------------------------------------------------------------
+$sock = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+if ($sock === false) {
+    daemon_log('CRITICAL', 'socket_create failed: ' . socket_strerror(socket_last_error()));
+    exit(1);
+}
+socket_set_option($sock, SOL_SOCKET, SO_REUSEADDR, 1);
+
+if (!socket_bind($sock, $listenAddr, $listenPort)) {
+    daemon_log('CRITICAL', 'socket_bind failed on '
+        . $listenAddr . ':' . $listenPort . ': '
+        . socket_strerror(socket_last_error($sock)));
+    exit(1);
+}
+daemon_log('INFO', 'Listening for SNMP traps on ' . $listenAddr . ':' . $listenPort . '/udp');
+
+// ---------------------------------------------------------------------------
+// Drop privileges after port is bound
+// ---------------------------------------------------------------------------
+drop_privileges($daemonUser, $daemonGroup);
+
+// Record config.ini mtime now, with daemon-user permissions.
+// If the file is not readable by the daemon user, live reload is disabled (restart required).
+$configIniMtime = ($moduleConfigPath !== '' && is_readable($moduleConfigPath))
+    ? (int)filemtime($moduleConfigPath) : -1; // -1 = unreadable, never trigger reload
+
+// ---------------------------------------------------------------------------
+// PID file and signal handling
+// ---------------------------------------------------------------------------
+write_pid($pidFile);
+
+$running      = true;
+$reloadRules  = false;
+
+if (function_exists('pcntl_async_signals')) {
+    pcntl_async_signals(true);
+}
+if (function_exists('pcntl_signal')) {
+    pcntl_signal(SIGTERM, function () use (&$running, $pidFile) {
+        daemon_log('INFO', 'SIGTERM received, shutting down');
+        $running = false;
+    });
+    pcntl_signal(SIGINT, function () use (&$running, $pidFile) {
+        daemon_log('INFO', 'SIGINT received, shutting down');
+        $running = false;
+    });
+    pcntl_signal(SIGHUP, function () use (&$reloadRules) {
+        daemon_log('INFO', 'SIGHUP received — reloading filter rules');
+        $reloadRules = true;
+    });
+}
+
+daemon_log('INFO', 'Daemon started (PID ' . getmypid() . ')');
+
+// ---------------------------------------------------------------------------
+// Main receive loop
+// ---------------------------------------------------------------------------
+$buf    = '';
+$sender = '';
+$port   = 0;
+
+while ($running) {
+    $reads   = [$sock];
+    $writes  = null;
+    $excepts = null;
+    $tvSec   = 5;
+    $tvUsec  = 0;
+
+    $n = socket_select($reads, $writes, $excepts, $tvSec, $tvUsec);
+
+    if ($n === false) {
+        $errno = socket_last_error();
+        if ($errno === 4 /* EINTR — interrupted by signal */) {
+            if (function_exists('pcntl_signal_dispatch')) {
+                pcntl_signal_dispatch();
+            }
+            continue;
+        }
+        daemon_log('ERROR', 'socket_select: ' . socket_strerror($errno));
+        break;
+    }
+
+    if ($n > 0) {
+        $bytes = socket_recvfrom($sock, $buf, 65535, 0, $sender, $port);
+        if ($bytes > 0) {
+            $trap = parse_snmp_trap($buf, $sender, $v3users);
+            if ($trap !== null) {
+                process_trap($trap, $filters, $resolver, $writer, $resolveHostnames);
+            }
+        }
+    }
+
+    // Periodic: reload filter rules when stale
+    $filters->reloadIfStale($filterInterval);
+
+    // Live-reload v3users when config.ini is modified (no daemon restart needed).
+    // $configIniMtime == -1 means file is not readable by daemon user → skip reload.
+    if ($moduleConfigPath !== '' && $configIniMtime !== -1) {
+        $newMtime = is_readable($moduleConfigPath) ? (int)filemtime($moduleConfigPath) : $configIniMtime;
+        if ($newMtime !== $configIniMtime) {
+            $configIniMtime = $newMtime;
+            $reloadedCfg    = load_config($configPath);
+            $newV3users     = parse_v3users($reloadedCfg);
+            if ($newV3users !== $v3users) {
+                $v3users = $newV3users;
+                $v3named = array_filter(array_keys($v3users), fn($k) => $k !== "\0accept_any");
+                daemon_log('INFO', 'SNMPv3 config reloaded — users: '
+                    . (!empty($v3named) ? implode(', ', $v3named) : 'none')
+                    . (isset($v3users["\0accept_any"]) ? ' (accept_any)' : ''));
+            }
+        }
+    }
+
+    // Reload on SIGHUP
+    if ($reloadRules) {
+        $filters->reload();
+        if ($moduleConfigPath !== '' && $configIniMtime !== -1) {
+            $reloadedCfg    = load_config($configPath);
+            $newV3users     = parse_v3users($reloadedCfg);
+            if ($newV3users !== $v3users) {
+                $v3users        = $newV3users;
+                $configIniMtime = is_readable($moduleConfigPath) ? (int)filemtime($moduleConfigPath) : $configIniMtime;
+                daemon_log('INFO', 'SNMPv3 config reloaded via SIGHUP');
+            }
+        }
+        $reloadRules = false;
+    }
+
+    // Periodic housekeeping: auto-acknowledge and retention
+    if ($autoAckHours > 0 || $retDays > 0 || $ackRetDays > 0) {
+        if (time() - $lastHousekeeping >= $housekeepingInterval) {
+            $lastHousekeeping = time();
+            try {
+                $pdo    = $db->connection();
+                $dbType = $db->getType();
+                $total  = 0;
+
+                $isPg = ($dbType === 'pgsql');
+
+                if ($autoAckHours > 0) {
+                    $h    = (int)$autoAckHours;
+                    $sql  = $isPg
+                        ? "UPDATE snmptrap SET acknowledged=1, acknowledged_by='daemon', acknowledged_at=NOW()"
+                          . " WHERE acknowledged=0 AND received_at < NOW() - INTERVAL '{$h} hours'"
+                        : "UPDATE snmptrap SET acknowledged=1, acknowledged_by='daemon', acknowledged_at=UTC_TIMESTAMP()"
+                          . " WHERE acknowledged=0 AND received_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$h} HOUR)";
+                    $n = $pdo->exec($sql);
+                    if ($n > 0) {
+                        daemon_log('INFO', "Housekeeping: auto-acknowledged {$n} trap(s) older than {$h}h");
+                    }
+                }
+
+                if ($retDays > 0) {
+                    $d   = (int)$retDays;
+                    $sql = $isPg
+                        ? "DELETE FROM snmptrap WHERE received_at < NOW() - INTERVAL '{$d} days'"
+                        : "DELETE FROM snmptrap WHERE received_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$d} DAY)";
+                    $n = $pdo->exec($sql);
+                    if ($n > 0) {
+                        daemon_log('INFO', "Housekeeping: deleted {$n} trap(s) beyond {$d}d retention");
+                    }
+                }
+
+                if ($ackRetDays > 0) {
+                    $d   = (int)$ackRetDays;
+                    $sql = $isPg
+                        ? "DELETE FROM snmptrap WHERE acknowledged=1 AND acknowledged_at < NOW() - INTERVAL '{$d} days'"
+                        : "DELETE FROM snmptrap WHERE acknowledged=1"
+                          . " AND acknowledged_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$d} DAY)";
+                    $n = $pdo->exec($sql);
+                    if ($n > 0) {
+                        daemon_log('INFO', "Housekeeping: deleted {$n} acknowledged trap(s) beyond {$d}d ack-retention");
+                    }
+                }
+            } catch (\Throwable $e) {
+                daemon_log('WARNING', 'Housekeeping failed: ' . $e->getMessage());
+            }
+        }
+    }
+
+    if (function_exists('pcntl_signal_dispatch')) {
+        pcntl_signal_dispatch();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------
+socket_close($sock);
+remove_pid($pidFile);
+daemon_log('INFO', 'Daemon stopped');
+
+if ($logFh) {
+    fclose($logFh);
+}
+exit(0);

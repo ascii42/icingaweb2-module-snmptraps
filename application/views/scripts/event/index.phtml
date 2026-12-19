@@ -1,0 +1,270 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls">
+<?= $this->tabs ?>
+<form method="get" action="<?= $this->href('snmptraps/event') ?>" class="trap-filter-bar icinga-controls">
+  <input type="search" name="q" value="<?= $this->escape($this->search) ?>"
+         placeholder="<?= $this->translate('Search host, trap name, message…') ?>">
+  <select name="severity">
+    <option value=""><?= $this->translate('All severities') ?></option>
+    <?php foreach (['emergency','alert','critical','error','warning','notice','info','debug','unknown'] as $sev): ?>
+    <option value="<?= $sev ?>" <?= (($this->filters['severity'] ?? '') === $sev) ? 'selected' : '' ?>>
+      <?= ucfirst($sev) ?>
+    </option>
+    <?php endforeach ?>
+  </select>
+  <select name="acknowledged">
+    <option value=""><?= $this->translate('All states') ?></option>
+    <option value="0" <?= (isset($this->filters['acknowledged']) && $this->filters['acknowledged'] === '0') ? 'selected' : '' ?>>
+      <?= $this->translate('Unacknowledged') ?>
+    </option>
+    <option value="1" <?= (($this->filters['acknowledged'] ?? '') === '1') ? 'selected' : '' ?>>
+      <?= $this->translate('Acknowledged') ?>
+    </option>
+  </select>
+  <input type="text" name="host_address" value="<?= $this->escape($this->filters['host_address'] ?? '') ?>"
+         placeholder="<?= $this->translate('Host IP') ?>">
+  <button type="submit" class="btn-primary"><?= $this->translate('Filter') ?></button>
+  <a href="<?= $this->href('snmptraps/event') ?>" class="link-button"><?= $this->translate('Reset') ?></a>
+</form>
+</div>
+<div class="content">
+<?php
+$_limFilterQ = array_merge($this->filters, ['q' => $this->search]);
+?>
+<div style="display:flex;justify-content:space-between;align-items:center;margin:.4rem 0">
+  <span><?= sprintf($this->translate('%d trap(s) found'), $this->total) ?></span>
+  <div style="display:flex;align-items:center;gap:1rem">
+    <span style="display:flex;align-items:center;gap:.3rem;font-size:.9em">
+      #
+      <select onchange="window.location.href=this.value"
+              style="background:var(--default-input-bg,var(--low-sat-blue,#404d72));color:var(--default-text-color,var(--text-color,#fff));border:1px solid var(--gray-lighter,#4b4b4b);padding:1px 4px;border-radius:3px">
+        <?php foreach ([25, 50, 100, 250, 500] as $_lim): ?>
+        <?php $_lq = array_merge($_limFilterQ, ['limit' => $_lim, 'page' => 1]); ?>
+        <option value="<?= $this->href('snmptraps/event', $_lq) ?>"
+                <?= ($this->perPage === $_lim) ? 'selected' : '' ?>><?= $_lim ?></option>
+        <?php endforeach ?>
+      </select>
+    </span>
+    <?php if ($this->totalPages > 1): ?>
+    <div style="display:flex;gap:.25rem;align-items:center;font-size:.9em">
+      <?php if ($this->page > 1): ?>
+      <a href="<?= $this->href('snmptraps/event', array_merge($_limFilterQ, ['page' => $this->page - 1])) ?>">&laquo;</a>
+      <?php endif ?>
+      <?php $__s = max(1, $this->page - 3); $__e = min($this->totalPages, $this->page + 3); ?>
+      <?php if ($__s > 1): ?><a href="<?= $this->href('snmptraps/event', array_merge($_limFilterQ, ['page' => 1])) ?>">1</a><?php if ($__s > 2): ?><span style="color:#666">…</span><?php endif ?><?php endif ?>
+      <?php for ($p = $__s; $p <= $__e; $p++): ?>
+        <?php if ($p === $this->page): ?><span style="font-weight:bold;color:#fff;padding:0 4px"><?= $p ?></span>
+        <?php else: ?><a href="<?= $this->href('snmptraps/event', array_merge($_limFilterQ, ['page' => $p])) ?>" style="padding:0 4px"><?= $p ?></a><?php endif ?>
+      <?php endfor ?>
+      <?php if ($__e < $this->totalPages): ?><?php if ($__e < $this->totalPages - 1): ?><span style="color:#666">…</span><?php endif ?><a href="<?= $this->href('snmptraps/event', array_merge($_limFilterQ, ['page' => $this->totalPages])) ?>"><?= $this->totalPages ?></a><?php endif ?>
+      <?php if ($this->page < $this->totalPages): ?>
+      <a href="<?= $this->href('snmptraps/event', array_merge($_limFilterQ, ['page' => $this->page + 1])) ?>">&raquo;</a>
+      <?php endif ?>
+    </div>
+    <?php endif ?>
+  </div>
+</div>
+
+<?php if (!empty($this->chartData)): ?>
+<div style="width:100%;margin:.5rem 0 1rem">
+  <canvas id="trap-chart" style="width:100%;height:180px;display:block"></canvas>
+</div>
+<script>
+(function() {
+  var raw = <?= json_encode($this->chartData) ?>;
+  if (!raw || !raw.length) return;
+
+  var sevOrder  = ['emergency','alert','critical','error','warning','notice','info','debug','unknown'];
+  var sevLabels = {
+    emergency:'Emergency', alert:'Alert',    critical:'Critical',
+    error:'Error',         warning:'Warning', notice:'Notice',
+    info:'Info',           debug:'Debug',     unknown:'Unknown'
+  };
+  var sevColors = {
+    emergency:'#B71C1C', alert:'#E53935', critical:'#FF5722',
+    error:'#FF9800',     warning:'#FFC107', notice:'#D4E157',
+    info:'#43A047',      debug:'#78909C',   unknown:'#8E24AA'
+  };
+
+  var buckets = [...new Set(raw.map(function(r){ return r.bucket; }))].sort();
+  var lookup  = {};
+  raw.forEach(function(r) {
+    if (!lookup[r.bucket]) lookup[r.bucket] = {};
+    lookup[r.bucket][r.severity] = parseInt(r.cnt, 10);
+  });
+  var active = sevOrder.filter(function(s) {
+    return raw.some(function(r){ return r.severity === s; });
+  });
+
+  function renderChart() {
+    new Chart(document.getElementById('trap-chart'), {
+      type: 'bar',
+      data: {
+        labels: buckets,
+        datasets: active.map(function(s) {
+          return {
+            label:           sevLabels[s],
+            data:            buckets.map(function(b){ return (lookup[b] && lookup[b][s]) || 0; }),
+            backgroundColor: sevColors[s],
+            borderRadius:    2,
+            borderSkipped:   false
+          };
+        })
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: {
+          legend: { position:'right', labels:{ color:'#bbb', boxWidth:12, padding:8, font:{size:11} } }
+        },
+        scales: {
+          x: { stacked:true, ticks:{ color:'#777', maxRotation:45, font:{size:10} }, grid:{ color:'#1e2a35' } },
+          y: { stacked:true, beginAtZero:true, ticks:{ color:'#777', precision:0 }, grid:{ color:'#1e2a35' } }
+        }
+      }
+    });
+  }
+
+  if (typeof Chart !== 'undefined') {
+    renderChart();
+  } else {
+    var s = document.createElement('script');
+    s.src = <?= json_encode((string)$this->href('snmptraps/event/chartjs')) ?>;
+    s.onload = renderChart;
+    document.head.appendChild(s);
+  }
+})();
+</script>
+<?php endif ?>
+
+<?php if (empty($this->traps)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No traps match the current filter.') ?></p>
+<?php else: ?>
+
+<form method="post" action="<?= $this->href('snmptraps/event/bulkdelete') ?>" id="trap-list-form">
+  <table class="common-table table-row-selectable snmptrap-list trap-list">
+    <thead>
+      <tr>
+        <?php if ($this->canDelete): ?><th style="width:1%"><input type="checkbox" id="select-all"></th><?php endif ?>
+        <th><?= $this->translate('ID') ?></th>
+        <th><?= $this->translate('Received') ?></th>
+        <th><?= $this->translate('Host') ?></th>
+        <th><?= $this->translate('Trap Name / OID') ?></th>
+        <th><?= $this->translate('Severity') ?></th>
+        <th><?= $this->translate('Message') ?></th>
+        <th><?= $this->translate('Ack') ?></th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    <?php foreach ($this->traps as $trap): ?>
+      <tr class="snmptrap severity-<?= $this->escape($trap['severity']) ?><?= $trap['acknowledged'] ? ' trap-ack' : '' ?>">
+        <?php if ($this->canDelete): ?>
+        <td><input type="checkbox" name="ids[]" value="<?= (int)$trap['id'] ?>"></td>
+        <?php endif ?>
+        <td><?= (int)$trap['id'] ?></td>
+        <td class="trap-time"><?= $this->escape(substr($trap['received_at'], 0, 19)) ?></td>
+        <td class="trap-host"><?= $this->escape($trap['host_name'] ?: $trap['host_address']) ?></td>
+        <td>
+          <a href="<?= $this->href('snmptraps/event/show', ['id' => $trap['id']]) ?>">
+            <?= $this->escape($trap['trap_name'] ?: $trap['trap_oid']) ?>
+          </a>
+        </td>
+        <td>
+          <span class="badge severity-<?= $this->escape($trap['severity']) ?>">
+            <?= strtoupper($this->escape($trap['severity'])) ?>
+          </span>
+        </td>
+        <td class="trap-msg"><?= $this->escape(mb_strimwidth($trap['message'] ?? '', 0, 80, '…')) ?></td>
+        <td>
+          <?php if ($trap['acknowledged']): ?>
+            <span title="<?= $this->escape($trap['acknowledged_by'] . ' @ ' . $trap['acknowledged_at']) ?>">&#10003;</span>
+          <?php endif ?>
+        </td>
+        <td>
+          <?php if ($this->canAck): ?>
+          <?php $ackVal = $trap['acknowledged'] ? '0' : '1'; ?>
+          <form method="post"
+                action="<?= $this->href('snmptraps/event/acknowledge', ['id' => $trap['id'], 'ack' => $ackVal]) ?>"
+                style="display:inline">
+            <button type="submit" class="link-button"
+                    title="<?= $trap['acknowledged'] ? $this->translate('Unacknowledge') : $this->translate('Acknowledge') ?>">
+              <?= $trap['acknowledged'] ? '&#8617;' : '&#10003;' ?>
+            </button>
+          </form>
+          <?php endif ?>
+        </td>
+      </tr>
+    <?php endforeach ?>
+    </tbody>
+  </table>
+</form>
+
+<?php
+$filterFields = [];
+foreach (['host_address', 'host_name', 'severity', 'snmp_version', 'community', 'trap_oid', 'acknowledged'] as $_fc) {
+    if (isset($this->filters[$_fc]) && $this->filters[$_fc] !== '') {
+        $filterFields[$_fc] = $this->filters[$_fc];
+    }
+}
+if (!empty($this->search)) {
+    $filterFields['q'] = $this->search;
+}
+?>
+
+<?php if ($this->canDelete || $this->canAck): ?>
+<div class="bulk-actions icinga-controls" style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-top:.5rem">
+  <?php if ($this->canAck): ?>
+  <button type="submit" form="trap-list-form" class="btn-primary"
+          formaction="<?= $this->href('snmptraps/event/bulkacknowledge') ?>"
+          onclick="return confirm('<?= $this->translate('Acknowledge selected traps?') ?>')">
+    <?= $this->translate('Ack selected') ?>
+  </button>
+  <?php endif ?>
+  <?php if ($this->canAck): ?>
+  <form method="post" action="<?= $this->href('snmptraps/event/acknowledgeall') ?>" style="display:contents">
+    <?php foreach ($filterFields as $_fn => $_fv): ?><input type="hidden" name="<?= $this->escape($_fn) ?>" value="<?= $this->escape($_fv) ?>"><?php endforeach ?>
+    <button type="submit" class="btn-primary"
+            onclick="return confirm('<?= $this->translate('Acknowledge all matching traps?') ?>')">
+      <?= $this->translate('Ack all') ?>
+    </button>
+  </form>
+  <?php endif ?>
+  <?php if ($this->canDelete): ?>
+  <button type="submit" form="trap-list-form" class="btn-remove"
+          style="color:#e74c3c;border-color:#e74c3c"
+          onclick="return confirm('<?= $this->translate('Delete selected traps?') ?>')">
+    <?= $this->translate('Delete selected') ?>
+  </button>
+  <?php endif ?>
+  <?php if ($this->canDelete): ?>
+  <form method="post" action="<?= $this->href('snmptraps/event/deleteall') ?>" style="display:contents">
+    <?php foreach ($filterFields as $_fn => $_fv): ?><input type="hidden" name="<?= $this->escape($_fn) ?>" value="<?= $this->escape($_fv) ?>"><?php endforeach ?>
+    <button type="submit" class="btn-remove"
+            style="color:#e74c3c;border-color:#e74c3c"
+            onclick="return confirm('<?= $this->translate('Delete ALL matching traps? This cannot be undone.') ?>')">
+      <?= $this->translate('Delete all') ?>
+    </button>
+  </form>
+  <?php endif ?>
+  <span class="bulk-count" id="bulk-count" style="margin-left:.5rem;color:#aaa;font-size:.9em"></span>
+</div>
+<?php endif ?>
+
+
+<?php endif ?>
+
+<script>
+document.getElementById('select-all')?.addEventListener('change', function() {
+  document.querySelectorAll('input[name="ids[]"]').forEach(cb => cb.checked = this.checked);
+  updateBulkCount();
+});
+document.querySelectorAll('input[name="ids[]"]').forEach(cb =>
+  cb.addEventListener('change', updateBulkCount)
+);
+function updateBulkCount() {
+  const n = document.querySelectorAll('input[name="ids[]"]:checked').length;
+  const el = document.getElementById('bulk-count');
+  if (el) el.textContent = n > 0 ? n + ' selected' : '';
+}
+</script>
+</div>

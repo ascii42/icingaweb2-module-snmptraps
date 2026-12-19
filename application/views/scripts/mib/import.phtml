@@ -1,0 +1,20 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->title ?></h2>
+<a href="<?= $this->href('snmptraps/mib') ?>">&larr; <?= $this->translate('Back') ?></a>
+
+<form method="post" action="<?= $this->href('snmptraps/mib/import') ?>"
+      enctype="multipart/form-data" class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('JSON File') ?> *</label></div>
+    <input type="file" name="import_file" accept=".json" required>
+    <p class="description"><?= $this->translate('Upload a JSON file previously exported from this module. Existing overrides with the same OID will be updated.') ?></p>
+  </div>
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Import') ?></button>
+    <a href="<?= $this->href('snmptraps/mib') ?>" class="link-button"><?= $this->translate('Cancel') ?></a>
+  </div>
+</form>
+</div>

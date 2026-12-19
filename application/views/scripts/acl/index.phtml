@@ -1,0 +1,143 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<p class="description">
+  <?= $this->translate('Define which source IPs and SNMP communities are allowed or blocked. Rules are evaluated by priority (lower = first). Without any rules, all traffic is accepted.') ?>
+  <a href="<?= $this->href('snmptraps/filter') ?>"><?= $this->translate('All filter rules') ?></a>
+</p>
+
+<?php if ($this->canManage): ?>
+<form method="post" action="<?= $this->href('snmptraps/acl') ?>" class="icinga-form icinga-controls">
+  <h2><?= $this->translate('Quick Add Rule') ?></h2>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Rule Type') ?></label></div>
+    <select name="rule_type">
+      <option value="allow_ip"><?= $this->translate('Allow Network / IP') ?></option>
+      <option value="allow_community"><?= $this->translate('Allow Community (SNMPv1/v2c)') ?></option>
+      <option value="allow_v3user"><?= $this->translate('Allow SNMPv3 User') ?></option>
+      <option value="block_ip"><?= $this->translate('Block Network / IP') ?></option>
+      <option value="block_community"><?= $this->translate('Block Community (SNMPv1/v2c)') ?></option>
+      <option value="block_v3user"><?= $this->translate('Block SNMPv3 User') ?></option>
+    </select>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Value') ?></label></div>
+    <input type="text" name="rule_value" required list="v3-users-list"
+           placeholder="<?= $this->translate('10.0.0.0/8  or  192.168.1.*  or  public  or  *') ?>">
+    <?php if (!empty($this->v3users)): ?>
+    <datalist id="v3-users-list">
+      <?php foreach ($this->v3users as $u): ?>
+      <option value="<?= $this->escape($u) ?>">
+      <?php endforeach ?>
+    </datalist>
+    <?php endif ?>
+    <p class="description"><?= $this->translate('Exact IP, prefix (192.168.1.*), /24 or /16 CIDR, 0.0.0.0/0, or * for any. SNMPv3 usernames are suggested for community rules.') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Priority') ?></label></div>
+    <input type="number" name="rule_priority" value="10" min="0" max="99999" style="width:80px">
+    <p class="description"><?= $this->translate('Lower priority = evaluated first. Allow rules typically use lower priority than block rules.') ?></p>
+  </div>
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Add Rule') ?></button>
+  </div>
+</form>
+<?php endif ?>
+
+<?php
+function renderAclRules(\Icinga\Web\View $v, array $rules, bool $canManage, string $emptyMsg, string $badgeClass): void {
+    if (empty($rules)):
+?>
+  <p class="description"><?= $emptyMsg ?></p>
+<?php else: ?>
+<table class="common-table">
+  <thead>
+    <tr>
+      <th><?= $v->translate('Priority') ?></th>
+      <th><?= $v->translate('Match') ?></th>
+      <th><?= $v->translate('Value') ?></th>
+      <th><?= $v->translate('Action') ?></th>
+      <th><?= $v->translate('Status') ?></th>
+      <?php if ($canManage): ?><th></th><?php endif ?>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($rules as $rule):
+      $conds = is_string($rule['conditions'])
+        ? (json_decode($rule['conditions'], true) ?? [])
+        : (array)$rule['conditions'];
+      $cond = $conds[0] ?? [];
+      $op = $cond['operator'] ?? 'eq';
+      $val = $cond['value'] ?? '';
+      $displayVal = $op === 'regex' && $val === '.*' ? '*'
+          : ($op === 'startswith' ? rtrim($val, '.') . '.*' : $val);
+  ?>
+    <tr class="<?= $rule['enabled'] ? '' : 'filter-rule disabled' ?>">
+      <td><?= (int)$rule['priority'] ?></td>
+      <td><code><?= $v->escape($cond['field'] ?? '') ?></code></td>
+      <td><strong><?= $v->escape($displayVal) ?></strong></td>
+      <td><span class="badge <?= $badgeClass ?>"><?= strtoupper($v->escape($rule['action'])) ?></span></td>
+      <td>
+        <?= $rule['enabled']
+          ? '<span class="badge state-ok">ON</span>'
+          : '<span class="badge state-critical">OFF</span>' ?>
+      </td>
+      <?php if ($canManage): ?>
+      <td style="white-space:nowrap">
+        <?php $toggleUrl = $v->href('snmptraps/acl/toggle', ['id' => $rule['id'], 'enabled' => ($rule['enabled'] ? '0' : '1')]) ?>
+        <form method="post" action="<?= $toggleUrl ?>" style="display:inline">
+          <button type="submit" class="link-button">
+            <?= $rule['enabled'] ? $v->translate('Disable') : $v->translate('Enable') ?>
+          </button>
+        </form>
+        |
+        <form method="post"
+              action="<?= $v->href('snmptraps/acl/delete', ['id' => $rule['id']]) ?>"
+              style="display:inline"
+              onsubmit="return confirm('<?= $v->translate('Delete this rule?') ?>')">
+          <button type="submit" class="link-button"><?= $v->translate('Delete') ?></button>
+        </form>
+        |
+        <a href="<?= $v->href('snmptraps/filter/edit', ['id' => $rule['id']]) ?>"><?= $v->translate('Edit') ?></a>
+      </td>
+      <?php endif ?>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php
+    endif;
+}
+?>
+
+<h2 style="color:#44bb77"><?= $this->translate('Allowed Networks') ?></h2>
+<?php renderAclRules($this, $this->ipAllow, $this->canManage,
+    $this->translate('No allow rules — all source IPs accepted by default.'), 'action-accept'); ?>
+
+<h2 style="color:#44bb77"><?= $this->translate('Allowed Communities (SNMPv1/v2c)') ?></h2>
+<?php renderAclRules($this, $this->commAllow, $this->canManage,
+    $this->translate('No allow rules — all communities accepted by default.'), 'action-accept'); ?>
+
+<h2 style="color:#44bb77"><?= $this->translate('Allowed SNMPv3 Users') ?></h2>
+<?php renderAclRules($this, $this->v3Allow, $this->canManage,
+    $this->translate('No allow rules — all SNMPv3 users accepted by default.'), 'action-accept'); ?>
+
+<h2 style="color:#ff5566"><?= $this->translate('Blocked Networks') ?></h2>
+<?php renderAclRules($this, $this->ipBlock, $this->canManage,
+    $this->translate('No IP blocks configured.'), 'action-drop'); ?>
+
+<h2 style="color:#ff5566"><?= $this->translate('Blocked Communities (SNMPv1/v2c)') ?></h2>
+<?php renderAclRules($this, $this->commBlock, $this->canManage,
+    $this->translate('No community blocks configured.'), 'action-drop'); ?>
+
+<h2 style="color:#ff5566"><?= $this->translate('Blocked SNMPv3 Users') ?></h2>
+<?php renderAclRules($this, $this->v3Block, $this->canManage,
+    $this->translate('No SNMPv3 user blocks configured.'), 'action-drop'); ?>
+
+<?php if (!empty($this->otherRules)): ?>
+<h2><?= $this->translate('Other Rules') ?></h2>
+<p class="description"><?= $this->translate('Drop/accept rules with multiple conditions. Manage in Filter Rules.') ?></p>
+<?php renderAclRules($this, $this->otherRules, false, $this->translate('None.'), 'action-drop'); ?>
+<?php endif ?>
+</div>

@@ -1,0 +1,94 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<a href="<?= $this->href('snmptraps/event') ?>">&larr; <?= $this->translate('Back to event list') ?></a>
+
+<table class="name-value-table detail-table">
+  <tr><th><?= $this->translate('Received') ?></th>
+      <td><?= $this->escape($this->trap['received_at']) ?></td></tr>
+  <tr><th><?= $this->translate('Host') ?></th>
+      <td><?= $this->escape($this->trap['host_name'] ?: $this->trap['host_address']) ?>
+          <?php if ($this->trap['host_name']): ?>
+            <span class="trap-time">(<?= $this->escape($this->trap['host_address']) ?>)</span>
+          <?php endif ?>
+      </td></tr>
+  <tr><th><?= (int)$this->trap['snmp_version'] === 3 ? $this->translate('User') : $this->translate('Community') ?></th>
+      <td><?= $this->escape($this->trap['community'] ?? '—') ?></td></tr>
+  <tr><th><?= $this->translate('SNMP Version') ?></th>
+      <td>v<?= (int)$this->trap['snmp_version'] ?></td></tr>
+  <tr><th><?= $this->translate('Trap OID') ?></th>
+      <td><code><?= $this->escape($this->trap['trap_oid']) ?></code></td></tr>
+  <tr><th><?= $this->translate('Trap Name') ?></th>
+      <td><?= $this->escape($this->trap['trap_name'] ?: '—') ?></td></tr>
+  <?php if ($this->trap['enterprise_oid']): ?>
+  <tr><th><?= $this->translate('Enterprise OID') ?></th>
+      <td><code><?= $this->escape($this->trap['enterprise_oid']) ?></code></td></tr>
+  <?php endif ?>
+  <tr><th><?= $this->translate('Severity') ?></th>
+      <td><span class="badge severity-<?= $this->escape($this->trap['severity']) ?>">
+        <?= strtoupper($this->escape($this->trap['severity'])) ?>
+      </span></td></tr>
+  <tr><th><?= $this->translate('Message') ?></th>
+      <td><?= $this->escape($this->trap['message'] ?? '—') ?></td></tr>
+  <tr><th><?= $this->translate('Acknowledged') ?></th>
+      <td>
+        <?php if ($this->trap['acknowledged']): ?>
+          <?= $this->translate('Yes') ?> —
+          <?= $this->escape($this->trap['acknowledged_by']) ?>
+          @ <?= $this->escape($this->trap['acknowledged_at']) ?>
+        <?php else: ?>
+          <?= $this->translate('No') ?>
+        <?php endif ?>
+      </td></tr>
+</table>
+
+<h2><?= $this->translate('Variable Bindings') ?></h2>
+<?php if (empty($this->varbinds)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No varbinds.') ?></p>
+<?php else: ?>
+<table class="common-table varbind-table">
+  <thead>
+    <tr>
+      <th>#</th>
+      <th><?= $this->translate('OID') ?></th>
+      <th><?= $this->translate('Name') ?></th>
+      <th><?= $this->translate('Type') ?></th>
+      <th><?= $this->translate('Value') ?></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->varbinds as $vb): ?>
+    <tr>
+      <td><?= (int)$vb['position'] ?></td>
+      <td><code><?= $this->escape($vb['oid']) ?></code></td>
+      <td><?= $this->escape($vb['oid_name'] ?? '') ?></td>
+      <td class="trap-time"><?= $this->escape($vb['value_type'] ?? '') ?></td>
+      <td><?= $this->escape($vb['value'] ?? '') ?></td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+
+<div class="icinga-controls" style="margin-top:16px; display:flex; gap:8px; flex-wrap:wrap;">
+  <?php if ($this->canAck): ?>
+  <?php $ackVal = $this->trap['acknowledged'] ? '0' : '1'; ?>
+  <form method="post"
+        action="<?= $this->href('snmptraps/event/acknowledge', ['id' => $this->trap['id'], 'ack' => $ackVal]) ?>"
+        style="display:inline">
+    <button type="submit" class="btn-primary">
+      <?= $this->trap['acknowledged'] ? $this->translate('Unacknowledge') : $this->translate('Acknowledge') ?>
+    </button>
+  </form>
+  <?php endif ?>
+
+  <?php if ($this->canDelete): ?>
+  <form method="post"
+        action="<?= $this->href('snmptraps/event/delete', ['id' => $this->trap['id']]) ?>"
+        style="display:inline"
+        onsubmit="return confirm('<?= $this->translate('Delete this trap?') ?>')">
+    <button type="submit" class="btn-remove"><?= $this->translate('Delete') ?></button>
+  </form>
+  <?php endif ?>
+</div>
+</div>

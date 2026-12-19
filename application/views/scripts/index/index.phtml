@@ -1,0 +1,60 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<?php if (isset($this->backendError)): ?>
+<div class="error">
+    <strong><?= $this->translate('Database error:') ?></strong>
+    <?= $this->escape($this->backendError) ?>
+</div>
+<?php endif ?>
+
+<div class="trap-summary">
+  <div class="trap-summary-box critical">
+    <div class="count"><?= (int)$this->counts['critical'] ?></div>
+    <div class="label"><?= $this->translate('Critical') ?></div>
+  </div>
+  <div class="trap-summary-box warning">
+    <div class="count"><?= (int)$this->counts['warning'] ?></div>
+    <div class="label"><?= $this->translate('Warning') ?></div>
+  </div>
+  <div class="trap-summary-box unknown">
+    <div class="count"><?= (int)$this->counts['unacked'] ?></div>
+    <div class="label"><?= $this->translate('Unacknowledged') ?></div>
+  </div>
+  <div class="trap-summary-box total">
+    <div class="count"><?= (int)$this->counts['total'] ?></div>
+    <div class="label"><?= $this->translate('Total Traps') ?></div>
+  </div>
+</div>
+
+<h2><?= $this->translate('Recent Unacknowledged Traps') ?></h2>
+<?php if (empty($this->recentTraps)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No unacknowledged traps.') ?></p>
+<?php else: ?>
+<table class="common-table table-row-selectable">
+  <thead>
+    <tr>
+      <th><?= $this->translate('Received') ?></th>
+      <th><?= $this->translate('Host') ?></th>
+      <th><?= $this->translate('Trap') ?></th>
+      <th><?= $this->translate('Severity') ?></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->recentTraps as $trap): ?>
+    <tr class="snmptrap severity-<?= $this->escape($trap['severity']) ?>">
+      <td><?= $this->escape($trap['received_at']) ?></td>
+      <td><?= $this->escape($trap['host_name'] ?: $trap['host_address']) ?></td>
+      <td>
+        <a href="<?= $this->href('snmptraps/event/show', ['id' => $trap['id']]) ?>">
+          <?= $this->escape($trap['trap_name'] ?: $trap['trap_oid']) ?>
+        </a>
+      </td>
+      <td class="severity"><?= $this->escape(strtoupper($trap['severity'])) ?></td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+<a href="<?= $this->href('snmptraps/event') ?>"><?= $this->translate('View all traps →') ?></a>
+</div>

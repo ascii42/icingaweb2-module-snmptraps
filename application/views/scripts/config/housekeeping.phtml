@@ -1,0 +1,44 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls">
+  <?= $this->tabs ?>
+</div>
+<div class="content">
+<form method="post" action="<?= $this->href('snmptraps/config/housekeeping') ?>" class="icinga-form icinga-controls">
+
+  <h3><?= $this->translate('Trap Retention') ?></h3>
+  <p class="description">
+    <?= $this->translate('Old traps are deleted automatically. Set 0 to keep forever.') ?>
+    <?= $this->translate('For automated cleanup, add to cron:') ?>
+    <code>icingacli snmptraps housekeeping run</code>
+  </p>
+
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Trap Retention (days)') ?></label></div>
+    <input type="number" name="retention_days" min="0" max="99999" style="width:100px"
+           value="<?= (int)$this->config->get('housekeeping','retention_days',90) ?>">
+    <p class="description"><?= $this->translate('Delete all traps older than this many days. 0 = keep forever.') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Acknowledged Retention (days)') ?></label></div>
+    <input type="number" name="retention_acknowledged_days" min="0" max="99999" style="width:100px"
+           value="<?= (int)$this->config->get('housekeeping','retention_acknowledged_days',30) ?>">
+    <p class="description"><?= $this->translate('Delete acknowledged traps sooner than the global retention period. 0 = use global retention.') ?></p>
+  </div>
+
+  <h3><?= $this->translate('Auto-Acknowledgement') ?></h3>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Auto-Acknowledge After (hours)') ?></label></div>
+    <input type="number" name="auto_ack_hours" min="0" max="99999" style="width:100px"
+           value="<?= (int)$this->config->get('housekeeping','auto_ack_hours',0) ?>">
+    <p class="description">
+      <?= $this->translate('Automatically acknowledge unacknowledged traps older than this many hours. 0 = disabled.') ?>
+    </p>
+  </div>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" class="btn-primary"><?= $this->translate('Save') ?></button>
+    <button type="submit" name="run_housekeeping" value="1" class="btn-primary"><?= $this->translate('Save &amp; Run Now') ?></button>
+  </div>
+</form>
+</div>

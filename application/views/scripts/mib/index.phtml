@@ -1,0 +1,142 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<?php if ($this->canManage): ?>
+<p style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+  <a href="<?= $this->href('snmptraps/mib/upload') ?>" class="btn-primary">
+    + <?= $this->translate('Upload MIB') ?>
+  </a>
+  <a href="<?= $this->href('snmptraps/mib/override') ?>" class="link-button">
+    + <?= $this->translate('Add OID Override') ?>
+  </a>
+  <button type="button" class="link-button"
+          onclick="window.location.href='<?= $this->href('snmptraps/mib/export') ?>'">
+    &#x21E9; <?= $this->translate('Export Overrides (JSON)') ?>
+  </button>
+  <button type="button" class="link-button"
+          onclick="window.location.href='<?= $this->href('snmptraps/mib/exportmibs') ?>'">
+    &#x21E9; <?= $this->translate('Export MIBs (ZIP)') ?>
+  </button>
+  <button type="button" class="link-button" id="toggle-import">
+    &#x21E7; <?= $this->translate('Import Overrides') ?>
+  </button>
+</p>
+<div id="import-form-wrap" style="display:none;margin-bottom:16px;max-width:600px;">
+  <form method="post" action="<?= $this->href('snmptraps/mib/import') ?>"
+        enctype="multipart/form-data">
+    <p style="margin:0 0 8px">
+      <?= $this->translate('Select a JSON file previously exported from this module. Existing overrides with the same OID will be updated.') ?>
+    </p>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <input type="file" name="import_file" accept=".json" required style="flex:1;min-width:200px;">
+      <button type="submit" class="btn-primary"><?= $this->translate('Import') ?></button>
+    </div>
+  </form>
+</div>
+<script>
+document.getElementById('toggle-import').addEventListener('click', function() {
+  var el = document.getElementById('import-form-wrap');
+  el.style.display = el.style.display === 'none' ? '' : 'none';
+});
+</script>
+<?php endif ?>
+
+<h2><?= $this->translate('Uploaded MIB Files') ?></h2>
+<?php if (empty($this->mibs)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No MIBs uploaded yet.') ?></p>
+<?php else: ?>
+<table class="common-table">
+  <thead>
+    <tr>
+      <th><?= $this->translate('Filename') ?></th>
+      <th><?= $this->translate('Module Name') ?></th>
+      <th><?= $this->translate('OID Count') ?></th>
+      <th><?= $this->translate('Uploaded') ?></th>
+      <th><?= $this->translate('By') ?></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->mibs as $mib): ?>
+    <tr class="<?= $mib['enabled'] ? '' : 'disabled' ?>">
+      <td><code><?= $this->escape($mib['filename']) ?></code></td>
+      <td><?= $this->escape($mib['module_name'] ?? '—') ?></td>
+      <td><?= (int)$mib['oid_count'] ?></td>
+      <td><?= $this->escape(substr($mib['uploaded_at'], 0, 16)) ?></td>
+      <td><?= $this->escape($mib['uploaded_by'] ?? '—') ?></td>
+      <td>
+        <?php if ($this->canManage): ?>
+        <a href="<?= $this->href('snmptraps/mib/edit', ['id' => $mib['id']]) ?>"><?= $this->translate('Edit') ?></a>
+        |
+        <a href="<?= $this->href('snmptraps/mib/convert', ['id' => $mib['id']]) ?>"><?= $this->translate('Convert') ?></a>
+        |
+        <form method="post" action="<?= $this->href('snmptraps/mib/reindex', ['id' => $mib['id']]) ?>"
+              style="display:inline"
+              title="<?= $this->translate('Parse all OID names from this MIB into the name map') ?>">
+          <button type="submit" class="link-button"><?= $this->translate('Re-index') ?></button>
+        </form>
+        |
+        <form method="post" action="<?= $this->href('snmptraps/mib/delete', ['id' => $mib['id']]) ?>"
+              style="display:inline"
+              onsubmit="return confirm('<?= $this->translate('Delete this MIB?') ?>')">
+          <button type="submit" class="link-button"><?= $this->translate('Delete') ?></button>
+        </form>
+        <?php endif ?>
+      </td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+
+<h2><?= $this->translate('OID Overrides') ?></h2>
+<p class="description"><?= $this->translate('Overrides take priority over MIB-resolved names. Use them to customise display names, severity mapping, and message templates for specific trap OIDs.') ?></p>
+<?php if (empty($this->overrides)): ?>
+  <p class="nothing-to-display"><?= $this->translate('No OID overrides configured.') ?></p>
+<?php else: ?>
+<table class="common-table">
+  <thead>
+    <tr>
+      <th><?= $this->translate('OID') ?></th>
+      <th><?= $this->translate('Display Name') ?></th>
+      <th><?= $this->translate('Severity') ?></th>
+      <th><?= $this->translate('Message Template') ?></th>
+      <th><?= $this->translate('Updated') ?></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($this->overrides as $ov): ?>
+    <tr>
+      <td><code><?= $this->escape($ov['oid']) ?></code></td>
+      <td><?= $this->escape($ov['display_name']) ?></td>
+      <td>
+        <?php if ($ov['severity']): ?>
+        <span class="badge severity-<?= $this->escape($ov['severity']) ?>">
+          <?= strtoupper($this->escape($ov['severity'])) ?>
+        </span>
+        <?php else: ?><span class="text-muted"><?= $this->translate('auto') ?></span><?php endif ?>
+      </td>
+      <td class="trap-time"><?= $this->escape(mb_strimwidth($ov['message_template'] ?? '', 0, 50, '…')) ?></td>
+      <td class="trap-time"><?= $this->escape(substr($ov['updated_at'] ?? $ov['created_at'], 0, 16)) ?></td>
+      <td>
+        <?php if ($this->canManage): ?>
+        <a href="<?= $this->href('snmptraps/mib/override', ['oid' => $ov['oid']]) ?>">
+          <?= $this->translate('Edit') ?>
+        </a>
+        |
+        <form method="post"
+              action="<?= $this->href('snmptraps/mib/deleteoverride') ?>"
+              style="display:inline"
+              onsubmit="return confirm('<?= $this->translate('Delete this override?') ?>')">
+          <input type="hidden" name="oid" value="<?= $this->escape($ov['oid']) ?>">
+          <button type="submit" class="link-button"><?= $this->translate('Delete') ?></button>
+        </form>
+        <?php endif ?>
+      </td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+</div>

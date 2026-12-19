@@ -1,0 +1,487 @@
+<?php
+
+namespace Icinga\Module\Snmptraps\Controllers;
+
+use Icinga\Application\Config;
+use Icinga\Web\Controller;
+use Icinga\Web\Notification;
+use Icinga\Web\Url;
+
+class ConfigController extends Controller
+{
+    public function init(): void
+    {
+        $this->assertPermission('config/modules');
+    }
+
+    public function indexAction(): void
+    {
+        $this->redirectNow(Url::fromPath('snmptraps/config/database'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab: Database Connection
+    // -------------------------------------------------------------------------
+    public function databaseAction(): void
+    {
+        $this->_initTabs('database');
+        $cfg = Config::module('snmptraps');
+
+        if ($this->getRequest()->isPost()) {
+            $post = $this->getRequest()->getPost();
+            $cfg->setSection('database', [
+                'type'     => trim($post['db_type']     ?? 'mysql'),
+                'host'     => trim($post['db_host']     ?? 'localhost'),
+                'port'     => (int)($post['db_port']    ?? 3306),
+                'dbname'   => trim($post['db_name']     ?? 'icingaweb2'),
+                'username' => trim($post['db_user']     ?? ''),
+                'password' => $post['db_pass']          ?? '',
+            ]);
+            $cfg->saveIni();
+            $cfg = Config::module('snmptraps');
+
+            if (!empty($post['test_connection'])) {
+                try {
+                    $this->buildPdo($cfg->getSection('database'));
+                    Notification::success($this->translate(
+                        'Configuration saved. Database connection successful.'
+                    ));
+                } catch (\Exception $e) {
+                    Notification::error(
+                        $this->translate('Configuration saved. Connection failed: ') . $e->getMessage()
+                    );
+                }
+            } elseif (!empty($post['init_schema'])) {
+                try {
+                    $pdo    = $this->buildPdo($cfg->getSection('database'));
+                    $result = $this->initSchema($pdo, $cfg->get('database', 'type', 'mysql'));
+                    Notification::success($this->translate('Configuration saved. ') . $result);
+                } catch (\Exception $e) {
+                    Notification::error(
+                        $this->translate('Configuration saved. Schema error: ') . $e->getMessage()
+                    );
+                }
+            } else {
+                Notification::success($this->translate('Database configuration saved.'));
+            }
+
+            $this->redirectNow(Url::fromPath('snmptraps/config/database'));
+        }
+
+        $this->view->config = $cfg;
+
+        try {
+            $dbSec = $cfg->getSection('database');
+            if ($dbSec->get('host')) {
+                $pdo = $this->buildPdo($dbSec);
+                $this->view->schemaStatus = $this->checkSchema($pdo);
+            }
+        } catch (\Throwable $e) {
+            $this->view->schemaStatus = null;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab: Daemon Settings
+    // -------------------------------------------------------------------------
+    public function daemonAction(): void
+    {
+        $this->_initTabs('daemon');
+        $cfg = Config::module('snmptraps');
+
+        if ($this->getRequest()->isPost()) {
+            $post = $this->getRequest()->getPost();
+
+            if (!empty($post['daemon_start'])) {
+                $out = []; $rc = 0;
+                exec('/usr/bin/sudo /bin/systemctl start snmptraps-daemon 2>&1', $out, $rc);
+                Notification::{$rc === 0 ? 'success' : 'error'}(
+                    $rc === 0 ? $this->translate('Daemon started.')
+                              : $this->translate('Start failed: ') . implode(' ', $out)
+                );
+                $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
+
+            } elseif (!empty($post['daemon_stop'])) {
+                $out = []; $rc = 0;
+                exec('/usr/bin/sudo /bin/systemctl stop snmptraps-daemon 2>&1', $out, $rc);
+                Notification::{$rc === 0 ? 'success' : 'error'}(
+                    $rc === 0 ? $this->translate('Daemon stopped.')
+                              : $this->translate('Stop failed: ') . implode(' ', $out)
+                );
+                $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
+
+            } elseif (!empty($post['daemon_restart'])) {
+                $out = []; $rc = 0;
+                exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
+                Notification::{$rc === 0 ? 'success' : 'error'}(
+                    $rc === 0 ? $this->translate('Daemon restarted.')
+                              : $this->translate('Restart failed: ') . implode(' ', $out)
+                );
+                $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
+
+            } elseif (!empty($post['v3_add'])) {
+                $username  = trim($post['v3_username']  ?? '');
+                $authProto = strtolower(trim($post['v3_auth_proto'] ?? ''));
+                $authPass  = trim($post['v3_auth_pass']  ?? '');
+                $privProto = strtolower(trim($post['v3_priv_proto'] ?? ''));
+                $privPass  = trim($post['v3_priv_pass']  ?? '');
+
+                if ($username === '') {
+                    Notification::error($this->translate('Username is required.'));
+                } elseif ($authProto !== '' && $authProto !== 'noauth' && $authPass === '') {
+                    Notification::error($this->translate('Authentication password is required when an auth protocol is selected.'));
+                } else {
+                    if ($authProto === '' || $authProto === 'noauth') {
+                        $spec = 'noauth';
+                    } elseif ($privProto !== '' && $privPass !== '') {
+                        $spec = "{$authProto}:{$authPass}:{$privProto}:{$privPass}";
+                    } else {
+                        $spec = "{$authProto}:{$authPass}";
+                    }
+                    $users = $this->loadV3Users($cfg);
+                    $users[$username] = $spec;
+                    $cfg->setSection('snmpv3_users', $users);
+                    $cfg->saveIni();
+                    Notification::success(sprintf($this->translate("SNMPv3 user '%s' saved."), $username));
+                }
+                $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
+
+            } elseif (!empty($post['v3_delete'])) {
+                $username = trim($post['v3_delete_user'] ?? '');
+                if ($username !== '') {
+                    $users = $this->loadV3Users($cfg);
+                    unset($users[$username]);
+                    $cfg->setSection('snmpv3_users', $users);
+                    $cfg->saveIni();
+                    Notification::success(sprintf($this->translate("SNMPv3 user '%s' deleted."), $username));
+                }
+                $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
+
+            } else {
+                // General settings
+                $cfg->setSection('daemon', [
+                    'listen_address'         => trim($post['listen_address']         ?? '0.0.0.0'),
+                    'listen_port'            => max(1, min(65535, (int)($post['listen_port'] ?? 162))),
+                    'user'                   => trim($post['daemon_user']             ?? 'icinga'),
+                    'group'                  => trim($post['daemon_group']            ?? 'icinga'),
+                    'log_level'              => trim($post['log_level']               ?? 'INFO'),
+                    'mib_dir'                => trim($post['mib_dir']                ?? '/etc/icingaweb2/modules/snmptraps/mibs'),
+                    'resolve_hostnames'      => empty($post['resolve_hostnames'])     ? '0' : '1',
+                    'filter_reload_interval' => max(5, (int)($post['filter_reload_interval'] ?? 60)),
+                ]);
+                $cfg->setSection('snmpv3', [
+                    'accept_any' => empty($post['v3_accept_any']) ? '0' : '1',
+                ]);
+                $cfg->saveIni();
+
+                $wantAutostart = !empty($post['autostart']);
+                exec('/usr/bin/sudo /bin/systemctl ' . ($wantAutostart ? 'enable' : 'disable')
+                     . ' snmptraps-daemon 2>&1');
+
+                if (!empty($post['save_restart'])) {
+                    exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
+                    if ($rc === 0) {
+                        Notification::success($this->translate('Daemon configuration saved and daemon restarted.'));
+                    } else {
+                        Notification::warning($this->translate('Configuration saved, but restart failed: ') . implode(' ', $out));
+                    }
+                } else {
+                    Notification::success($this->translate('Daemon configuration saved. Restart the daemon to apply changes.'));
+                }
+                $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
+            }
+        }
+
+        $this->view->config      = $cfg;
+        $this->view->daemonStatus = $this->checkDaemonStatus();
+        $this->view->v3acceptAny  = (bool)(int)$cfg->get('snmpv3', 'accept_any', '0');
+        $this->view->v3users      = $this->buildV3UserDisplay($cfg);
+    }
+
+    private function loadV3Users(Config $cfg): array
+    {
+        $users = [];
+        $section = $cfg->getSection('snmpv3_users');
+        if ($section) {
+            foreach ($section as $k => $v) {
+                $users[(string)$k] = (string)$v;
+            }
+        }
+        return $users;
+    }
+
+    private function buildV3UserDisplay(Config $cfg): array
+    {
+        $display = [];
+        foreach ($this->loadV3Users($cfg) as $username => $spec) {
+            $spec  = trim($spec);
+            $lower = strtolower($spec);
+            if ($lower === 'noauth' || $lower === '') {
+                $display[$username] = ['auth_proto' => '', 'priv_proto' => '', 'mode' => 'noAuthNoPriv'];
+            } else {
+                $parts      = array_map('trim', explode(':', $spec, 4));
+                $authProto  = strtoupper($parts[0] ?? '');
+                $privProto  = !empty($parts[2]) ? strtoupper($parts[2]) : '';
+                $display[$username] = [
+                    'auth_proto' => $authProto,
+                    'priv_proto' => $privProto,
+                    'mode'       => $privProto !== '' ? 'authPriv' : 'authNoPriv',
+                ];
+            }
+        }
+        return $display;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab: Housekeeping
+    // -------------------------------------------------------------------------
+    public function housekeepingAction(): void
+    {
+        $this->_initTabs('housekeeping');
+        $cfg = Config::module('snmptraps');
+
+        if ($this->getRequest()->isPost()) {
+            $post = $this->getRequest()->getPost();
+            $cfg->setSection('housekeeping', [
+                'retention_days'              => max(0, (int)($post['retention_days']              ?? 90)),
+                'retention_acknowledged_days' => max(0, (int)($post['retention_acknowledged_days'] ?? 30)),
+                'auto_ack_hours'              => max(0, (int)($post['auto_ack_hours']              ?? 0)),
+            ]);
+            $cfg->saveIni();
+
+            if (!empty($post['run_housekeeping'])) {
+                try {
+                    $pdo     = $this->buildPdo($cfg->getSection('database'));
+                    $result  = $this->runHousekeeping($pdo, $cfg->getSection('housekeeping'));
+                    Notification::success(sprintf(
+                        $this->translate('Configuration saved. Deleted %d trap(s), auto-acknowledged %d.'),
+                        $result['deleted'], $result['auto_acked']
+                    ));
+                } catch (\Exception $e) {
+                    Notification::error(
+                        $this->translate('Configuration saved. Housekeeping failed: ') . $e->getMessage()
+                    );
+                }
+            } else {
+                Notification::success($this->translate('Housekeeping configuration saved.'));
+            }
+
+            $this->redirectNow(Url::fromPath('snmptraps/config/housekeeping'));
+        }
+
+        $this->view->config = $cfg;
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private function _initTabs(string $active): void
+    {
+        $this->view->tabs = $this->getTabs()
+            ->add('database', [
+                'label' => $this->translate('Database'),
+                'url'   => Url::fromPath('snmptraps/config/database'),
+            ])
+            ->add('daemon', [
+                'label' => $this->translate('Daemon'),
+                'url'   => Url::fromPath('snmptraps/config/daemon'),
+            ])
+            ->add('housekeeping', [
+                'label' => $this->translate('Housekeeping'),
+                'url'   => Url::fromPath('snmptraps/config/housekeeping'),
+            ])
+            ->activate($active);
+    }
+
+    private function checkDaemonStatus(): array
+    {
+        // Check autostart (enabled) status
+        $autostart = false;
+        exec('systemctl is-enabled snmptraps-daemon 2>/dev/null', $enLines, $enRc);
+        if ($enRc !== 127) {
+            $autostart = (trim($enLines[0] ?? '') === 'enabled');
+        }
+
+        // Try systemd first
+        exec('systemctl is-active snmptraps-daemon 2>/dev/null', $lines, $rc);
+        if ($rc !== 127) {
+            $running = ($rc === 0);
+            return [
+                'running'   => $running,
+                'autostart' => $autostart,
+                'method'    => 'systemd',
+                'detail'    => $running ? 'active (running)' : trim($lines[0] ?? 'inactive'),
+            ];
+        }
+        // systemctl not found — fall back to pgrep
+        exec('pgrep -f "snmptraps-daemon" 2>/dev/null', $pids, $rc2);
+        return [
+            'running'   => ($rc2 === 0),
+            'autostart' => $autostart,
+            'method'    => 'pgrep',
+            'detail'    => ($rc2 === 0) ? 'running (pid ' . implode(', ', $pids) . ')' : 'not running',
+        ];
+    }
+
+    private function buildPdo($dbSec): \PDO
+    {
+        $type = strtolower($dbSec->get('type', 'mysql'));
+        $host = $dbSec->get('host', 'localhost');
+        $port = (int)$dbSec->get('port', 3306);
+        $name = $dbSec->get('dbname', '');
+        $user = $dbSec->get('username', '');
+        $pass = $dbSec->get('password', '');
+
+        if (in_array($type, ['mysql', 'mariadb'])) {
+            $dsn  = "mysql:host={$host};port={$port};dbname={$name};charset=utf8mb4";
+            $mysqlTimeout = defined('PDO::MYSQL_ATTR_CONNECT_TIMEOUT')
+                ? \PDO::MYSQL_ATTR_CONNECT_TIMEOUT
+                : 2007;
+            $opts = [
+                \PDO::ATTR_ERRMODE            => \PDO::ERRMODE_EXCEPTION,
+                \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+                $mysqlTimeout                 => 5,
+            ];
+        } else {
+            $dsn  = "pgsql:host={$host};port={$port};dbname={$name};connect_timeout=5";
+            $opts = [
+                \PDO::ATTR_ERRMODE            => \PDO::ERRMODE_EXCEPTION,
+                \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+            ];
+        }
+
+        return new \PDO($dsn, $user, $pass, $opts);
+    }
+
+    private function checkSchema(\PDO $pdo): array
+    {
+        $tables = ['snmptrap', 'snmptrap_varbind', 'snmptrap_oid_override',
+                   'snmptrap_filter', 'snmptrap_mib', 'snmptrap_oid_map', 'snmptrap_monitor'];
+        $existing = [];
+        foreach ($tables as $t) {
+            try {
+                $pdo->query("SELECT 1 FROM {$t} LIMIT 0");
+                $existing[] = $t;
+            } catch (\PDOException $e) {
+                // table missing
+            }
+        }
+        return ['found' => $existing, 'expected' => $tables];
+    }
+
+    private function initSchema(\PDO $pdo, string $type): string
+    {
+        $type    = strtolower($type);
+        $sqlFile = in_array($type, ['mysql', 'mariadb'])
+            ? dirname(__DIR__, 2) . '/schema/mysql.sql'
+            : dirname(__DIR__, 2) . '/schema/pgsql.sql';
+
+        if (!is_readable($sqlFile)) {
+            throw new \RuntimeException("Schema file not found: {$sqlFile}");
+        }
+
+        $sql = file_get_contents($sqlFile);
+        // Strip -- line comments before splitting
+        $sql = preg_replace('/--[^\n]*\n/', "\n", $sql);
+
+        $count = 0;
+        foreach ($this->splitSqlStatements($sql) as $stmt) {
+            try {
+                $pdo->exec($stmt);
+                $count++;
+            } catch (\PDOException $e) {
+                // Skip failed SET statements (e.g. SET time_zone requires SUPER privilege)
+                if (!preg_match('/^\s*SET\s+/i', $stmt)) {
+                    throw $e;
+                }
+            }
+        }
+        return sprintf('Schema applied: %d statement(s) executed successfully.', $count);
+    }
+
+    /**
+     * Split SQL into individual statements, respecting quoted strings.
+     * Prevents semicolons inside COMMENT '...' from breaking the split.
+     */
+    private function splitSqlStatements(string $sql): array
+    {
+        $statements = [];
+        $current    = '';
+        $inString   = false;
+        $stringChar = '';
+        $len        = strlen($sql);
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+
+            if ($inString) {
+                $current .= $ch;
+                if ($ch === $stringChar) {
+                    // Handle escaped quote: '' or ""
+                    if ($i + 1 < $len && $sql[$i + 1] === $stringChar) {
+                        $current .= $sql[++$i];
+                    } else {
+                        $inString = false;
+                    }
+                }
+            } elseif ($ch === "'" || $ch === '"' || $ch === '`') {
+                $inString   = true;
+                $stringChar = $ch;
+                $current   .= $ch;
+            } elseif ($ch === ';') {
+                $stmt = trim($current);
+                if ($stmt !== '') {
+                    $statements[] = $stmt;
+                }
+                $current = '';
+            } else {
+                $current .= $ch;
+            }
+        }
+
+        $stmt = trim($current);
+        if ($stmt !== '') {
+            $statements[] = $stmt;
+        }
+
+        return $statements;
+    }
+
+    private function runHousekeeping(\PDO $pdo, $hkCfg): array
+    {
+        $deleted   = 0;
+        $autoAcked = 0;
+        $retDays   = (int)$hkCfg->get('retention_days', 90);
+        $ackDays   = (int)$hkCfg->get('retention_acknowledged_days', 30);
+        $autoAckH  = (int)$hkCfg->get('auto_ack_hours', 0);
+
+        if ($autoAckH > 0) {
+            $since = date('Y-m-d H:i:s', time() - $autoAckH * 3600);
+            $stmt  = $pdo->prepare(
+                "UPDATE snmptrap SET acknowledged=1, acknowledged_by='auto', acknowledged_at=NOW()
+                 WHERE acknowledged=0 AND received_at < ?"
+            );
+            $stmt->execute([$since]);
+            $autoAcked = $stmt->rowCount();
+        }
+
+        if ($retDays > 0) {
+            $since = date('Y-m-d H:i:s', time() - $retDays * 86400);
+            $stmt  = $pdo->prepare("DELETE FROM snmptrap WHERE received_at < ?");
+            $stmt->execute([$since]);
+            $deleted += $stmt->rowCount();
+        }
+
+        if ($ackDays > 0) {
+            $since = date('Y-m-d H:i:s', time() - $ackDays * 86400);
+            $stmt  = $pdo->prepare(
+                "DELETE FROM snmptrap WHERE acknowledged=1 AND acknowledged_at < ?"
+            );
+            $stmt->execute([$since]);
+            $deleted += $stmt->rowCount();
+        }
+
+        return ['deleted' => $deleted, 'auto_acked' => $autoAcked];
+    }
+}
