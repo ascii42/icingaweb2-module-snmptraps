@@ -43,7 +43,7 @@ An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Include
 | ![Access Control](doc/screenshots/07-access-control.png) | ![Monitoring Rules](doc/screenshots/08-monitoring-rules.png) |
 
 | Daemon Configuration |
-|---|---|
+|---|
 | ![Daemon Configuration](doc/screenshots/09-daemon-config.png) |
 
 ## Requirements
