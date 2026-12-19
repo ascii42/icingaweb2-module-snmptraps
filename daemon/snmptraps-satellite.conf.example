@@ -1,0 +1,54 @@
+; snmptraps-satellite.conf.example
+; ============================================================
+; Satellite daemon configuration for distributed trap collection.
+; Copy to /etc/icingaweb2/modules/snmptraps/daemon.conf and adjust.
+;
+; The satellite collects SNMP traps locally and writes them to the
+; central database via an autossh port-forward tunnel (port 5664).
+;
+; Setup:
+;   1. Install the daemon on the satellite:
+;        rsync -av daemon/ satellite:/opt/snmptraps-daemon/
+;   2. Generate a dedicated SSH keypair (no passphrase):
+;        ssh-keygen -t ed25519 -f /etc/icingaweb2/modules/snmptraps/tunnel_id_ed25519
+;   3. Add the public key to the central server's authorized_keys for the
+;      tunnel user, with forwarding-only restrictions:
+;        command="",no-pty,no-agent-forwarding,no-X11-forwarding \
+;        ssh-ed25519 AAAA... snmptraps-satellite
+;   4. Enable the autossh tunnel service on the satellite:
+;        systemctl enable --now 'snmptraps-autossh@central.example.com'
+;   5. Enable this daemon on the satellite:
+;        systemctl enable --now snmptraps-daemon
+; ============================================================
+
+[daemon]
+listen_address = 0.0.0.0
+listen_port    = 162
+user           = icinga
+group          = icinga
+log_file       = /var/log/icingaweb2/snmptraps-daemon.log
+log_level      = INFO
+resolve_hostnames = 0
+
+; Database: connect via autossh tunnel (local port 5664 -> central DB port 5432)
+; Adjust dbname, username, and password to match the central database.
+[database]
+type     = pgsql
+host     = 127.0.0.1
+port     = 5664
+dbname   = icingatraps
+username = icingaweb2
+password = change_me
+
+; Use file spool as a local buffer.
+; Traps received while the DB tunnel is down are queued in /var/spool/icingatrap/
+; and flushed automatically once the tunnel recovers.
+[spool]
+type = file
+dir  = /var/spool/icingatrap
+
+[housekeeping]
+; No local retention needed — central server manages that.
+retention_days              = 0
+retention_acknowledged_days = 0
+auto_ack_hours              = 0

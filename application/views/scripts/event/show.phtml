@@ -4,8 +4,16 @@
 <a href="<?= $this->href('snmptraps/event') ?>">&larr; <?= $this->translate('Back to event list') ?></a>
 
 <table class="name-value-table detail-table">
-  <tr><th><?= $this->translate('Received') ?></th>
+  <?php $eventCount = (int)($this->trap['event_count'] ?? 1); ?>
+  <?php $isDedup = $eventCount > 1 && !empty($this->trap['last_seen_at']); ?>
+  <tr><th><?= $isDedup ? $this->translate('First Received') : $this->translate('Received') ?></th>
       <td><?= $this->escape($this->trap['received_at']) ?></td></tr>
+  <?php if ($isDedup): ?>
+  <tr><th><?= $this->translate('Last Received') ?></th>
+      <td><?= $this->escape($this->trap['last_seen_at']) ?></td></tr>
+  <tr><th><?= $this->translate('Event Count') ?></th>
+      <td><?= $eventCount ?> &times; <?= $this->translate('(deduplicated)') ?></td></tr>
+  <?php endif ?>
   <tr><th><?= $this->translate('Host') ?></th>
       <td><?= $this->escape($this->trap['host_name'] ?: $this->trap['host_address']) ?>
           <?php if ($this->trap['host_name']): ?>

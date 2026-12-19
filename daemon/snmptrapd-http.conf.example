@@ -1,0 +1,38 @@
+# snmptrapd-http.conf.example
+# ============================================================
+# Satellite option B — HTTP trap forwarding via Python handler
+# Preserves original source IPs for all SNMP versions.
+# Requires net-snmp + Python 3 on the satellite.
+#
+# How it works:
+#   snmptrapd calls snmptrapd-http-handler.py for each trap.
+#   The handler parses the trap data and POSTs it via HTTPS to
+#   the central IcingaWeb2 snmptraps ingest API, including the
+#   original sender IP in the payload.
+#
+# Install:
+#   1. Copy the handler to the satellite:
+#        cp snmptrapd-http-handler.py /usr/local/lib/snmptraps/
+#        chmod +x /usr/local/lib/snmptraps/snmptrapd-http-handler.py
+#
+#   2. Edit the handler: set INGEST_URL and ICINGA_USER/ICINGA_PASS
+#      (use a dedicated IcingaWeb2 machine user with snmptraps/ingest permission)
+#
+#   3. Install this config:
+#        cp snmptrapd-http.conf.example /etc/snmp/snmptrapd.conf
+#        systemctl enable --now snmptrapd
+#
+#   4. On the central IcingaWeb2:
+#        - Create a machine user (e.g. "snmptraps-satellite")
+#        - Assign the "snmptraps/ingest" role/permission
+# ============================================================
+
+# Accept traps from any community
+authCommunity log,execute,net public
+authCommunity log,execute,net private
+
+# Call the HTTP handler for every received trap
+traphandle default /usr/local/lib/snmptraps/snmptrapd-http-handler.py
+
+# Keep local logging for debugging (optional)
+doNotLogTraps no

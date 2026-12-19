@@ -1,0 +1,38 @@
+# snmptrapd-forward.conf.example
+# ============================================================
+# Satellite option A — UDP trap forwarding via snmptrapd
+# Requires only net-snmp on the satellite. Zero PHP needed.
+#
+# How it works:
+#   The satellite's snmptrapd receives traps on UDP 162 and
+#   forwards the raw PDUs to the central server's UDP 162.
+#   The central server's snmptraps daemon processes them as
+#   if they arrived directly.
+#
+# Source IP note:
+#   SNMPv2c / SNMPv3 traps: the central server sees the
+#   SATELLITE's IP as the source address.
+#   SNMPv1 traps: the original agent-addr field is preserved
+#   in the PDU and can be recovered.
+#   If per-device source IPs are required, use Option B
+#   (snmptrapd-http.conf.example) instead.
+#
+# Install:
+#   cp snmptrapd-forward.conf.example /etc/snmp/snmptrapd.conf
+#   systemctl enable --now snmptrapd
+#
+# Firewall:
+#   Allow outbound UDP to central.example.com:162 from satellite.
+#   Allow inbound UDP 162 on central server from satellite IP.
+# ============================================================
+
+# Accept traps from any community (adjust as needed)
+authCommunity log,execute,net public
+authCommunity log,execute,net private
+
+# Forward every received trap to the central snmptraps daemon.
+# Replace central.example.com with your central server's hostname or IP.
+forward default udp:central.example.com:162
+
+# Optional: also log locally for debugging
+# doNotLogTraps no

@@ -714,6 +714,7 @@ $DEFAULTS = [
         'group'                 => 'icinga',
         'filter_reload_interval'=> '10',
         'resolve_hostnames'     => '0',
+        'dedup_enabled'         => '1',
     ],
     'database' => [
         'type'     => 'mysql',
@@ -735,6 +736,24 @@ $DEFAULTS = [
         'retention_days'              => '90',
         'retention_acknowledged_days' => '30',
         'auto_ack_hours'              => '0',
+    ],
+    // Trap spool: decouples UDP receive from DB writes for high-volume environments.
+    // type = none  — direct write (default)
+    // type = file  — atomic JSON files under <dir>/incoming/
+    // type = redis — LPUSH/RPOP via a dedicated Redis instance
+    // fallback = file — when type=redis, write to file spool if Redis is unreachable
+    'spool' => [
+        'type'     => 'none',
+        'dir'      => '/var/spool/icingatrap',
+        'fallback' => 'none',
+    ],
+    // Redis connection (used when spool.type = redis)
+    'redis' => [
+        'host'     => '127.0.0.1',
+        'port'     => '6381',
+        'password' => '',
+        'list_key' => 'snmptraps:incoming',
+        'db'       => '0',
     ],
 ];
 
@@ -770,6 +789,12 @@ function load_config(string $path): array
             }
             foreach ($modIni['housekeeping'] ?? [] as $k => $v) {
                 $cfg['housekeeping'][(string)$k] = (string)$v;
+            }
+            foreach ($modIni['spool'] ?? [] as $k => $v) {
+                $cfg['spool'][(string)$k] = (string)$v;
+            }
+            foreach ($modIni['redis'] ?? [] as $k => $v) {
+                $cfg['redis'][(string)$k] = (string)$v;
             }
             // SNMPv3 users
             foreach ($modIni['snmpv3_users'] ?? [] as $username => $spec) {
@@ -812,6 +837,47 @@ function parse_v3users(array $cfg): array
         ];
     }
     return $users;
+}
+
+// ---------------------------------------------------------------------------
+// Host pattern matching (used by auto-expiry housekeeping)
+// ---------------------------------------------------------------------------
+function ip_in_cidr(string $ip, string $cidr): bool
+{
+    if (strpos($ip, ':') !== false) {
+        return false; // IPv6 CIDR not supported
+    }
+    $parts = explode('/', $cidr, 2);
+    if (count($parts) !== 2) {
+        return false;
+    }
+    $ipLong  = ip2long($ip);
+    $netLong = ip2long($parts[0]);
+    $bits    = (int)$parts[1];
+    if ($ipLong === false || $netLong === false || $bits < 0 || $bits > 32) {
+        return false;
+    }
+    if ($bits === 0) {
+        return true;
+    }
+    $mask = -1 << (32 - $bits);
+    return ($ipLong & $mask) === ($netLong & $mask);
+}
+
+function host_matches_pattern(string $host, string $pattern): bool
+{
+    $pattern = trim($pattern);
+    if ($pattern === '' || $pattern === '*') {
+        return true;
+    }
+    if (strpos($pattern, '/') !== false) {
+        return ip_in_cidr($host, $pattern);
+    }
+    if (strpos($pattern, '*') !== false) {
+        $regex = '/^' . str_replace('\*', '.*', preg_quote($pattern, '/')) . '$/i';
+        return (bool)preg_match($regex, $host);
+    }
+    return strcasecmp($host, $pattern) === 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,66 +1293,361 @@ class DaemonOidResolver
 class DaemonTrapWriter
 {
     private DaemonDB $db;
+    private bool $dedupEnabled;
 
-    public function __construct(DaemonDB $db)
+    public function __construct(DaemonDB $db, bool $dedupEnabled = true)
     {
-        $this->db = $db;
+        $this->db           = $db;
+        $this->dedupEnabled = $dedupEnabled;
     }
 
     public function write(array $trap): ?int
     {
         try {
-            $pdo = $this->db->connection();
+            $pdo  = $this->db->connection();
+            $isPg = ($this->db->getType() === 'pgsql');
+            $fp   = sha1(($trap['host_address'] ?? '') . '|' . ($trap['trap_oid'] ?? ''));
+            $now  = $trap['received_at'];
+
             $pdo->beginTransaction();
 
-            $stmt = $pdo->prepare(
-                'INSERT INTO snmptrap '
-                . '(received_at, host_address, host_name, community, snmp_version, '
-                . ' trap_oid, trap_name, enterprise_oid, generic_trap, specific_trap, severity, message) '
-                . 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
-            );
-            $stmt->execute([
-                $trap['received_at'],
-                $trap['host_address'],
-                $trap['host_name']     ?? null,
-                $trap['community'],
-                (int)($trap['snmp_version'] ?? 2),
-                $trap['trap_oid'],
-                $trap['trap_name']     ?? null,
-                $trap['enterprise_oid'] ?? null,
-                isset($trap['generic_trap'])  ? (int)$trap['generic_trap']  : null,
-                isset($trap['specific_trap']) ? (int)$trap['specific_trap'] : null,
-                $trap['severity']      ?? 'info',
-                $trap['message']       ?? null,
-            ]);
+            // Deduplication: bump existing unacknowledged trap with same host+OID fingerprint
+            if ($this->dedupEnabled) {
+                $existingId = false;
+                try {
+                    $st = $pdo->prepare(
+                        'SELECT id FROM snmptrap WHERE fingerprint = ? AND acknowledged = 0 ORDER BY id DESC LIMIT 1'
+                    );
+                    $st->execute([$fp]);
+                    $existingId = $st->fetchColumn();
+                } catch (\Throwable $_) {}
 
-            $trapId = (int) $pdo->lastInsertId();
+                if ($existingId !== false && $existingId !== null && $existingId !== '') {
+                    try {
+                        $pdo->prepare(
+                            'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ? WHERE id = ?'
+                        )->execute([$now, (int)$existingId]);
+                        $pdo->commit();
+                        return (int)$existingId;
+                    } catch (\Throwable $_) {}
+                }
+            }
+
+            // New trap — try with dedup columns, fall back to base columns if schema is old
+            $trapId = null;
+            try {
+                $pdo->prepare(
+                    'INSERT INTO snmptrap (received_at, host_address, host_name, community, snmp_version,'
+                    . ' trap_oid, trap_name, enterprise_oid, generic_trap, specific_trap,'
+                    . ' severity, message, fingerprint, event_count, last_seen_at)'
+                    . ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)'
+                )->execute([
+                    $trap['received_at'], $trap['host_address'], $trap['host_name'] ?? null,
+                    $trap['community'], (int)($trap['snmp_version'] ?? 2), $trap['trap_oid'],
+                    $trap['trap_name'] ?? null, $trap['enterprise_oid'] ?? null,
+                    isset($trap['generic_trap'])  ? (int)$trap['generic_trap']  : null,
+                    isset($trap['specific_trap']) ? (int)$trap['specific_trap'] : null,
+                    $trap['severity'] ?? 'info', $trap['message'] ?? null, $fp, $now,
+                ]);
+                $trapId = $isPg ? (int)$pdo->query('SELECT lastval()')->fetchColumn()
+                                : (int)$pdo->lastInsertId();
+            } catch (\Throwable $_) {
+                // Schema migration not yet applied — insert without dedup columns
+                $pdo->prepare(
+                    'INSERT INTO snmptrap (received_at, host_address, host_name, community, snmp_version,'
+                    . ' trap_oid, trap_name, enterprise_oid, generic_trap, specific_trap, severity, message)'
+                    . ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
+                )->execute([
+                    $trap['received_at'], $trap['host_address'], $trap['host_name'] ?? null,
+                    $trap['community'], (int)($trap['snmp_version'] ?? 2), $trap['trap_oid'],
+                    $trap['trap_name'] ?? null, $trap['enterprise_oid'] ?? null,
+                    isset($trap['generic_trap'])  ? (int)$trap['generic_trap']  : null,
+                    isset($trap['specific_trap']) ? (int)$trap['specific_trap'] : null,
+                    $trap['severity'] ?? 'info', $trap['message'] ?? null,
+                ]);
+                $trapId = $isPg ? (int)$pdo->query('SELECT lastval()')->fetchColumn()
+                                : (int)$pdo->lastInsertId();
+            }
 
             foreach ($trap['varbinds'] ?? [] as $pos => $vb) {
-                $stmt2 = $pdo->prepare(
-                    'INSERT INTO snmptrap_varbind '
-                    . '(trap_id, position, oid, oid_name, value, value_type) '
-                    . 'VALUES (?,?,?,?,?,?)'
-                );
-                $stmt2->execute([
-                    $trapId,
-                    (int)$pos,
-                    $vb['oid']        ?? '',
-                    $vb['oid_name']   ?? null,
-                    $vb['value']      ?? null,
-                    $vb['value_type'] ?? null,
+                $pdo->prepare(
+                    'INSERT INTO snmptrap_varbind (trap_id, position, oid, oid_name, value, value_type)'
+                    . ' VALUES (?,?,?,?,?,?)'
+                )->execute([
+                    $trapId, (int)$pos, $vb['oid'] ?? '', $vb['oid_name'] ?? null,
+                    $vb['value'] ?? null, $vb['value_type'] ?? null,
                 ]);
             }
 
             $pdo->commit();
             return $trapId;
         } catch (\Throwable $e) {
-            try {
-                $pdo->rollBack();
-            } catch (\Throwable $_) {}
+            try { $pdo->rollBack(); } catch (\Throwable $_) {}
             daemon_log('ERROR', 'DB write failed: ' . $e->getMessage());
             return null;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Redis client (RESP protocol) — no extension required
+// ---------------------------------------------------------------------------
+class MinimalRedisClient
+{
+    private $sock = null;
+    private string $host;
+    private int    $port;
+    private string $password;
+    private int    $dbNum;
+
+    public function __construct(string $host, int $port, string $password, int $db = 0)
+    {
+        $this->host     = $host;
+        $this->port     = $port;
+        $this->password = $password;
+        $this->dbNum    = $db;
+    }
+
+    private function connect(): void
+    {
+        $this->sock = @fsockopen($this->host, $this->port, $errno, $errstr, 2.0);
+        if (!$this->sock) {
+            throw new \RuntimeException("Redis connect to {$this->host}:{$this->port} failed: {$errstr}");
+        }
+        stream_set_timeout($this->sock, 2);
+        if ($this->password !== '') {
+            $this->command(['AUTH', $this->password]);
+        }
+        if ($this->dbNum > 0) {
+            $this->command(['SELECT', (string)$this->dbNum]);
+        }
+    }
+
+    private function ensureConnected(): void
+    {
+        if (!$this->sock || feof($this->sock)) {
+            $this->sock = null;
+            $this->connect();
+        }
+    }
+
+    private function command(array $parts): mixed
+    {
+        $this->ensureConnected();
+        $cmd = '*' . count($parts) . "\r\n";
+        foreach ($parts as $p) {
+            $p    = (string)$p;
+            $cmd .= '$' . strlen($p) . "\r\n" . $p . "\r\n";
+        }
+        if (!fwrite($this->sock, $cmd)) {
+            $this->sock = null;
+            throw new \RuntimeException('Redis write failed');
+        }
+        return $this->readReply();
+    }
+
+    private function readReply(): mixed
+    {
+        $line = fgets($this->sock, 4096);
+        if ($line === false) {
+            $this->sock = null;
+            throw new \RuntimeException('Redis connection lost');
+        }
+        $type = $line[0];
+        $data = rtrim(substr($line, 1), "\r\n");
+        switch ($type) {
+            case '+': return $data;
+            case ':': return (int)$data;
+            case '-': throw new \RuntimeException("Redis error: {$data}");
+            case '$':
+                $len = (int)$data;
+                if ($len === -1) return null;
+                $bulk = '';
+                while (strlen($bulk) < $len + 2) {
+                    $chunk = fread($this->sock, $len + 2 - strlen($bulk));
+                    if ($chunk === false) {
+                        $this->sock = null;
+                        throw new \RuntimeException('Redis read failed');
+                    }
+                    $bulk .= $chunk;
+                }
+                return substr($bulk, 0, $len);
+            case '*':
+                $count = (int)$data;
+                if ($count === -1) return null;
+                $arr = [];
+                for ($i = 0; $i < $count; $i++) {
+                    $arr[] = $this->readReply();
+                }
+                return $arr;
+        }
+        throw new \RuntimeException("Unknown Redis reply type: {$type}");
+    }
+
+    public function lpush(string $key, string $value): int
+    {
+        return (int)$this->command(['LPUSH', $key, $value]);
+    }
+
+    public function rpop(string $key): ?string
+    {
+        return $this->command(['RPOP', $key]);
+    }
+
+    public function ping(): bool
+    {
+        try {
+            return $this->command(['PING']) === 'PONG';
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spool manager — file or Redis buffer for high-volume trap decoupling
+// ---------------------------------------------------------------------------
+class SpoolManager
+{
+    private string $type;
+    private string $dir;
+    private ?MinimalRedisClient $redis;
+    private string $redisKey;
+    private bool $fileFallback;   // when type=redis: write to file on Redis failure
+
+    public function __construct(string $type, array $cfg)
+    {
+        $this->type         = $type;
+        $this->dir          = rtrim($cfg['spool']['dir'] ?? '/var/spool/icingatrap', '/');
+        $this->redisKey     = $cfg['redis']['list_key'] ?? 'snmptraps:incoming';
+        $this->redis        = null;
+        $this->fileFallback = ($cfg['spool']['fallback'] ?? 'none') === 'file';
+
+        if ($type === 'file' || ($type === 'redis' && $this->fileFallback)) {
+            $incoming = $this->dir . '/incoming';
+            if (!is_dir($incoming)) {
+                @mkdir($incoming, 0750, true);
+            }
+        }
+        if ($type === 'redis') {
+            try {
+                $this->redis = new MinimalRedisClient(
+                    $cfg['redis']['host']     ?? '127.0.0.1',
+                    (int)($cfg['redis']['port']     ?? 6381),
+                    $cfg['redis']['password'] ?? '',
+                    (int)($cfg['redis']['db']       ?? 0)
+                );
+                if (!$this->redis->ping()) {
+                    throw new \RuntimeException('Redis ping failed');
+                }
+            } catch (\Throwable $e) {
+                if ($this->fileFallback) {
+                    daemon_log('WARNING', 'Redis spool unavailable: ' . $e->getMessage() . ' — using file fallback');
+                    $this->redis = null;
+                    // keep type=redis so we retry Redis on each write (via spoolRedis fallback path)
+                } else {
+                    daemon_log('ERROR', 'Redis spool unavailable: ' . $e->getMessage() . ' — falling back to direct write');
+                    $this->redis = null;
+                    $this->type  = 'none';
+                }
+            }
+        }
+    }
+
+    public function getType(): string { return $this->type; }
+
+    public function spoolRaw(array $rawTrap): void
+    {
+        if ($this->type === 'file') {
+            $this->spoolFile($rawTrap);
+        } elseif ($this->type === 'redis') {
+            $this->spoolRedis($rawTrap);
+        }
+    }
+
+    public function drainBatch(int $max = 50): array
+    {
+        if ($this->type === 'file') {
+            return $this->drainFile($max);
+        }
+        if ($this->type === 'redis') {
+            $traps = [];
+            // Drain file fallback first so buffered traps maintain rough order
+            if ($this->fileFallback) {
+                $traps = $this->drainFile(min($max, 20));
+            }
+            if ($this->redis !== null) {
+                $traps = array_merge($traps, $this->drainRedis($max - count($traps)));
+            }
+            return $traps;
+        }
+        return [];
+    }
+
+    private function spoolFile(array $rawTrap): void
+    {
+        $ts   = microtime(true);
+        $base = $this->dir . '/incoming/trap-' . sprintf('%.6f', $ts) . '-' . getmypid();
+        $tmp  = $base . '.json.tmp';
+        $dest = $base . '.json';
+        error_clear_last();
+        if (@file_put_contents($tmp, json_encode($rawTrap, JSON_UNESCAPED_UNICODE)) !== false) {
+            @rename($tmp, $dest);
+        } else {
+            $err = error_get_last();
+            daemon_log('WARNING', 'File spool write failed: ' . $dest
+                . ' — ' . ($err['message'] ?? 'unknown error'));
+        }
+    }
+
+    private function drainFile(int $max): array
+    {
+        $files = glob($this->dir . '/incoming/trap-*.json') ?: [];
+        sort($files);
+        $traps = [];
+        foreach (array_slice($files, 0, $max) as $file) {
+            $data = @file_get_contents($file);
+            @unlink($file);
+            if ($data === false) continue;
+            $trap = @json_decode($data, true);
+            if (is_array($trap)) $traps[] = $trap;
+        }
+        return $traps;
+    }
+
+    private function spoolRedis(array $rawTrap): void
+    {
+        if ($this->redis !== null) {
+            try {
+                $this->redis->lpush($this->redisKey, json_encode($rawTrap, JSON_UNESCAPED_UNICODE));
+                return;
+            } catch (\Throwable $e) {
+                daemon_log('WARNING', 'Redis spool write failed: ' . $e->getMessage()
+                    . ($this->fileFallback ? ' — writing to file fallback' : ''));
+                $this->redis = null; // mark dead until next reconnect attempt
+            }
+        }
+        // Redis unavailable — write to file fallback if configured, else discard
+        if ($this->fileFallback) {
+            $this->spoolFile($rawTrap);
+        }
+    }
+
+    private function drainRedis(int $max): array
+    {
+        $traps = [];
+        for ($i = 0; $i < $max; $i++) {
+            try {
+                $data = $this->redis->rpop($this->redisKey);
+            } catch (\Throwable $e) {
+                daemon_log('WARNING', 'Redis spool read failed: ' . $e->getMessage());
+                break;
+            }
+            if ($data === null) break;
+            $trap = @json_decode($data, true);
+            if (is_array($trap)) $traps[] = $trap;
+        }
+        return $traps;
     }
 }
 
@@ -1324,6 +1685,9 @@ function render_message(array $trap, ?string $template): string
         $msg = str_replace("{varbind[{$i}].value}",       $vb['value'] ?? '',              $msg);
         $msg = str_replace("{varbind[{$i}].name}",        $vb['oid_name'] ?: $vb['oid'],  $msg);
         $msg = str_replace("{varbind[{$vb['oid']}]}",     $vb['value'] ?? '',              $msg);
+        if (!empty($vb['oid_name'])) {
+            $msg = str_replace("{varbind[{$vb['oid_name']}]}", $vb['value'] ?? '', $msg);
+        }
     }
     return $msg;
 }
@@ -1474,6 +1838,89 @@ function process_trap(
 }
 
 // ---------------------------------------------------------------------------
+// Auto-expiry housekeeping — per monitor-rule auto-acknowledge
+// ---------------------------------------------------------------------------
+function housekeeping_auto_expiry(DaemonDB $db, bool $isPg): void
+{
+    try {
+        $rules = $db->fetchAll(
+            'SELECT id, host_patterns, trap_oid_filter, auto_ok_after_hours'
+            . ' FROM snmptrap_monitor WHERE enabled = 1 AND auto_ok_after_hours > 0'
+        );
+    } catch (\Throwable $e) {
+        return; // Column does not exist on old schema yet
+    }
+
+    if (empty($rules)) {
+        return;
+    }
+
+    $nowStr = gmdate('Y-m-d H:i:s');
+
+    foreach ($rules as $rule) {
+        $hours    = (int)$rule['auto_ok_after_hours'];
+        $patterns = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
+        if (empty($patterns) || $hours <= 0) {
+            continue;
+        }
+
+        $cutoff  = $isPg
+            ? "NOW() - INTERVAL '{$hours} hours'"
+            : "DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$hours} HOUR)";
+        $oidWhere = '';
+        $oidParam = [];
+        if (!empty($rule['trap_oid_filter'])) {
+            $oidWhere = ' AND trap_oid LIKE ?';
+            $oidParam = [rtrim($rule['trap_oid_filter'], '.') . '%'];
+        }
+
+        try {
+            $rows = $db->fetchAll(
+                "SELECT id, host_address, host_name FROM snmptrap"
+                . " WHERE acknowledged = 0"
+                . " AND COALESCE(last_seen_at, received_at) < {$cutoff}"
+                . $oidWhere,
+                $oidParam
+            );
+        } catch (\Throwable $e) {
+            continue;
+        }
+
+        $ids = [];
+        foreach ($rows as $row) {
+            foreach ($patterns as $pat) {
+                if (host_matches_pattern((string)$row['host_address'], (string)$pat)
+                    || (!empty($row['host_name'])
+                        && host_matches_pattern((string)$row['host_name'], (string)$pat))) {
+                    $ids[] = (int)$row['id'];
+                    break;
+                }
+            }
+        }
+
+        if (empty($ids)) {
+            continue;
+        }
+
+        $pdo = $db->connection();
+        foreach (array_chunk($ids, 100) as $chunk) {
+            $ph = implode(',', array_fill(0, count($chunk), '?'));
+            try {
+                $pdo->prepare(
+                    "UPDATE snmptrap SET acknowledged = 1, acknowledged_by = 'daemon-expiry',"
+                    . " acknowledged_at = ? WHERE id IN ({$ph})"
+                )->execute(array_merge([$nowStr], $chunk));
+            } catch (\Throwable $e) {
+                daemon_log('WARNING', 'Auto-expiry update failed: ' . $e->getMessage());
+            }
+        }
+
+        daemon_log('INFO', 'Housekeeping: auto-expired ' . count($ids)
+            . ' trap(s) for monitor rule #' . $rule['id']);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PID file helpers
 // ---------------------------------------------------------------------------
 function write_pid(string $path): void
@@ -1574,8 +2021,19 @@ try {
 
 $filters  = new DaemonFilterEngine($db);
 $resolver = new DaemonOidResolver($db);
-$writer   = new DaemonTrapWriter($db);
+$dedupEnabled = ($cfg['daemon']['dedup_enabled'] ?? '1') !== '0';
+$writer       = new DaemonTrapWriter($db, $dedupEnabled);
 $filters->reload();
+
+$spoolType = strtolower(trim($cfg['spool']['type'] ?? 'none'));
+if (!in_array($spoolType, ['file', 'redis'], true)) {
+    $spoolType = 'none';
+}
+$spoolMgr = new SpoolManager($spoolType, $cfg);
+$spoolType = $spoolMgr->getType(); // may have fallen back to 'none' on Redis error
+if ($spoolType !== 'none') {
+    daemon_log('INFO', "Trap spool enabled: type={$spoolType}");
+}
 
 $v3users = parse_v3users($cfg);
 $v3named = array_filter(array_keys($v3users), fn($k) => $k !== "\0accept_any");
@@ -1692,8 +2150,19 @@ while ($running) {
         if ($bytes > 0) {
             $trap = parse_snmp_trap($buf, $sender, $v3users);
             if ($trap !== null) {
-                process_trap($trap, $filters, $resolver, $writer, $resolveHostnames);
+                if ($spoolType !== 'none') {
+                    $spoolMgr->spoolRaw($trap);
+                } else {
+                    process_trap($trap, $filters, $resolver, $writer, $resolveHostnames);
+                }
             }
+        }
+    }
+
+    // Drain spool queue — process buffered traps in idle time
+    if ($spoolType !== 'none') {
+        foreach ($spoolMgr->drainBatch(50) as $spooledTrap) {
+            process_trap($spooledTrap, $filters, $resolver, $writer, $resolveHostnames);
         }
     }
 
@@ -1733,10 +2202,11 @@ while ($running) {
         $reloadRules = false;
     }
 
-    // Periodic housekeeping: auto-acknowledge and retention
-    if ($autoAckHours > 0 || $retDays > 0 || $ackRetDays > 0) {
-        if (time() - $lastHousekeeping >= $housekeepingInterval) {
-            $lastHousekeeping = time();
+    // Periodic housekeeping: auto-acknowledge, retention, and per-rule auto-expiry
+    if (time() - $lastHousekeeping >= $housekeepingInterval) {
+        $lastHousekeeping = time();
+        housekeeping_auto_expiry($db, $db->getType() === 'pgsql');
+        if ($autoAckHours > 0 || $retDays > 0 || $ackRetDays > 0) {
             try {
                 $pdo    = $db->connection();
                 $dbType = $db->getType();
@@ -1746,11 +2216,12 @@ while ($running) {
 
                 if ($autoAckHours > 0) {
                     $h    = (int)$autoAckHours;
+                    // Use COALESCE so deduped traps that keep bumping last_seen_at are not prematurely acked
                     $sql  = $isPg
                         ? "UPDATE snmptrap SET acknowledged=1, acknowledged_by='daemon', acknowledged_at=NOW()"
-                          . " WHERE acknowledged=0 AND received_at < NOW() - INTERVAL '{$h} hours'"
+                          . " WHERE acknowledged=0 AND COALESCE(last_seen_at, received_at) < NOW() - INTERVAL '{$h} hours'"
                         : "UPDATE snmptrap SET acknowledged=1, acknowledged_by='daemon', acknowledged_at=UTC_TIMESTAMP()"
-                          . " WHERE acknowledged=0 AND received_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$h} HOUR)";
+                          . " WHERE acknowledged=0 AND COALESCE(last_seen_at, received_at) < DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$h} HOUR)";
                     $n = $pdo->exec($sql);
                     if ($n > 0) {
                         daemon_log('INFO', "Housekeeping: auto-acknowledged {$n} trap(s) older than {$h}h");

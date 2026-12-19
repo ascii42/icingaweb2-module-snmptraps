@@ -1,0 +1,13 @@
+[Unit]
+Description=SNMP trap satellite heartbeat (one-shot)
+Documentation=https://github.com/ascii42/icingaweb2-module-snmptraps
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nobody
+Group=nogroup
+ExecStart=/usr/local/lib/snmptraps/snmptrapd-beacon.py
+StandardOutput=null
+StandardError=journal

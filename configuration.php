@@ -39,6 +39,10 @@ $section->add($this->translate('Monitoring Rules'), [
     'url'      => 'snmptraps/monitor',
     'priority' => 50,
 ]);
+$section->add($this->translate('Statistics'), [
+    'url'      => 'snmptraps/stats',
+    'priority' => 60,
+]);
 
 // -------------------------------------------------------------------------
 // Permissions
@@ -62,6 +66,10 @@ $this->providePermission(
 $this->providePermission(
     'snmptraps/manage-mibs',
     $this->translate('Allow uploading, deleting, and overriding MIBs')
+);
+$this->providePermission(
+    'snmptraps/ingest',
+    $this->translate('Allow posting traps via the HTTP ingest API (for satellite/agent forwarders)')
 );
 
 // -------------------------------------------------------------------------

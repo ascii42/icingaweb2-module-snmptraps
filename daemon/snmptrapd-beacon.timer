@@ -1,0 +1,14 @@
+[Unit]
+Description=Run SNMP trap satellite heartbeat every 5 minutes
+Documentation=https://github.com/ascii42/icingaweb2-module-snmptraps
+
+[Timer]
+# Fire 30s after boot, then every 5 minutes
+OnBootSec=30
+OnUnitActiveSec=5min
+# Spread load: randomize up to 10s so multiple satellites don't all hit at once
+RandomizedDelaySec=10
+Unit=snmptrapd-beacon.service
+
+[Install]
+WantedBy=timers.target

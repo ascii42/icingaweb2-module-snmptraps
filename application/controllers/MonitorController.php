@@ -69,16 +69,17 @@ class MonitorController extends Controller
             }
 
             $data = [
-                'name'            => $name,
-                'description'     => trim($post['description'] ?? ''),
-                'host_patterns'   => json_encode($patterns, JSON_UNESCAPED_UNICODE),
-                'trap_oid_filter' => trim($post['trap_oid_filter'] ?? '') ?: null,
-                'min_severity'    => in_array($post['min_severity'] ?? '', ['info','warning','critical','unknown'], true)
-                                     ? $post['min_severity']
-                                     : 'info',
-                'lookback_hours'  => max(1, (int)($post['lookback_hours'] ?? 24)),
-                'only_unacked'    => empty($post['only_unacked']) ? 0 : 1,
-                'enabled'         => empty($post['enabled'])      ? 0 : 1,
+                'name'                 => $name,
+                'description'          => trim($post['description'] ?? ''),
+                'host_patterns'        => json_encode($patterns, JSON_UNESCAPED_UNICODE),
+                'trap_oid_filter'      => trim($post['trap_oid_filter'] ?? '') ?: null,
+                'min_severity'         => in_array($post['min_severity'] ?? '', ['debug','info','notice','warning','error','critical','alert','emergency','unknown'], true)
+                                          ? $post['min_severity']
+                                          : 'info',
+                'lookback_hours'       => max(1, (int)($post['lookback_hours'] ?? 24)),
+                'only_unacked'         => empty($post['only_unacked']) ? 0 : 1,
+                'auto_ok_after_hours'  => max(0, (int)($post['auto_ok_after_hours'] ?? 0)),
+                'enabled'              => empty($post['enabled'])      ? 0 : 1,
                 'created_by'      => $this->Auth()->getUser()->getUsername(),
                 'updated_by'      => $this->Auth()->getUser()->getUsername(),
             ];

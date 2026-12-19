@@ -29,7 +29,9 @@ SyslogIdentifier=snmptraps-daemon
 NoNewPrivileges=false
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/run /var/log/icingaweb2
+; /var/spool is writable so file-based spool and Redis fallback work.
+; Add any custom spool directory here if changed from the default.
+ReadWritePaths=/var/run /var/log/icingaweb2 /var/spool
 PrivateTmp=true
 
 [Install]

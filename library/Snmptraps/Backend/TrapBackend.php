@@ -27,6 +27,11 @@ class TrapBackend
         return $this->dbType === 'pgsql';
     }
 
+    public function isPgsqlPublic(): bool
+    {
+        return $this->isPgsql();
+    }
+
     // -------------------------------------------------------------------------
     // Factory
     // -------------------------------------------------------------------------
@@ -90,11 +95,11 @@ class TrapBackend
                 ),
                 'severity' => new \Zend_Db_Expr("COALESCE(NULLIF(oo.severity,''), t.severity)"),
                 'message', 'acknowledged', 'acknowledged_by',
-                'acknowledged_at',
+                'acknowledged_at', 'event_count', 'last_seen_at', 'satellite',
             ])
             ->joinLeft(['oo' => 'snmptrap_oid_override'], 't.trap_oid = oo.oid', [])
             ->joinLeft(['om' => 'snmptrap_oid_map'],      't.trap_oid = om.oid', [])
-            ->order('t.received_at DESC');
+            ->order(new \Zend_Db_Expr('COALESCE(t.last_seen_at, t.received_at) DESC'));
 
         foreach ($filters as $col => $val) {
             if ($val !== null && $val !== '') {
@@ -584,5 +589,50 @@ class TrapBackend
     public function deleteMonitorRule(int $id): bool
     {
         return (bool) $this->db->delete('snmptrap_monitor', $this->db->quoteInto('id = ?', $id));
+    }
+
+    // -------------------------------------------------------------------------
+    // Retroactive OID resolution — back-fills trap_name and varbind oid_name
+    // for historical rows using the current override/MIB map tables.
+    // Called automatically after each MIB import.
+    // -------------------------------------------------------------------------
+
+    public function retroactiveOidResolution(): void
+    {
+        if ($this->isPgsql()) {
+            $this->db->query(
+                "UPDATE snmptrap SET trap_name = resolved.name
+                 FROM (
+                   SELECT t.id, COALESCE(NULLIF(oo.display_name, ''), om.name) AS name
+                   FROM snmptrap t
+                   LEFT JOIN snmptrap_oid_override oo ON oo.oid = t.trap_oid
+                   LEFT JOIN snmptrap_oid_map om ON om.oid = t.trap_oid
+                   WHERE (t.trap_name IS NULL OR t.trap_name = t.trap_oid)
+                     AND (oo.oid IS NOT NULL OR om.oid IS NOT NULL)
+                 ) resolved
+                 WHERE snmptrap.id = resolved.id"
+            );
+            $this->db->query(
+                "UPDATE snmptrap_varbind SET oid_name = m.name
+                 FROM snmptrap_oid_map m
+                 WHERE m.oid = snmptrap_varbind.oid
+                   AND (snmptrap_varbind.oid_name IS NULL OR snmptrap_varbind.oid_name = snmptrap_varbind.oid)"
+            );
+        } else {
+            $this->db->query(
+                "UPDATE snmptrap t
+                 LEFT JOIN snmptrap_oid_override oo ON oo.oid = t.trap_oid
+                 LEFT JOIN snmptrap_oid_map om ON om.oid = t.trap_oid
+                 SET t.trap_name = COALESCE(NULLIF(oo.display_name, ''), om.name)
+                 WHERE (t.trap_name IS NULL OR t.trap_name = t.trap_oid)
+                   AND (oo.oid IS NOT NULL OR om.oid IS NOT NULL)"
+            );
+            $this->db->query(
+                "UPDATE snmptrap_varbind v
+                 JOIN snmptrap_oid_map m ON m.oid = v.oid
+                 SET v.oid_name = m.name
+                 WHERE v.oid_name IS NULL OR v.oid_name = v.oid"
+            );
+        }
     }
 }

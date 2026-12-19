@@ -24,13 +24,18 @@ CREATE TABLE IF NOT EXISTS `snmptrap` (
     `acknowledged`      TINYINT(1)      NOT NULL DEFAULT 0,
     `acknowledged_by`   VARCHAR(255)    DEFAULT NULL,
     `acknowledged_at`   DATETIME        DEFAULT NULL,
+    `fingerprint`       VARCHAR(40)     DEFAULT NULL COMMENT 'SHA1(host_address|trap_oid) for deduplication',
+    `event_count`       INT UNSIGNED    NOT NULL DEFAULT 1 COMMENT 'Incremented on duplicate while unacknowledged',
+    `last_seen_at`      DATETIME(3)     DEFAULT NULL COMMENT 'Most recent receive time (updated on duplicate)',
+    `satellite`         VARCHAR(64)     DEFAULT NULL COMMENT 'Satellite ID if trap was forwarded via HTTP ingest',
     PRIMARY KEY (`id`),
-    INDEX `idx_received`    (`received_at`),
-    INDEX `idx_host`        (`host_address`),
-    INDEX `idx_host_name`   (`host_name`),
-    INDEX `idx_trap_oid`    (`trap_oid`(64)),
-    INDEX `idx_severity`    (`severity`),
-    INDEX `idx_ack`         (`acknowledged`)
+    INDEX `idx_received`     (`received_at`),
+    INDEX `idx_host`         (`host_address`),
+    INDEX `idx_host_name`    (`host_name`),
+    INDEX `idx_trap_oid`     (`trap_oid`(64)),
+    INDEX `idx_severity`     (`severity`),
+    INDEX `idx_ack`          (`acknowledged`),
+    INDEX `idx_fingerprint`  (`fingerprint`, `acknowledged`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -------------------------------------------------------------------------
@@ -128,9 +133,11 @@ CREATE TABLE IF NOT EXISTS `snmptrap_monitor` (
                      COMMENT 'Only count traps at or above this severity',
     `lookback_hours` SMALLINT UNSIGNED NOT NULL DEFAULT 24
                      COMMENT 'Look back this many hours into the trap history',
-    `only_unacked`   TINYINT(1)      NOT NULL DEFAULT 1
-                     COMMENT '1 = only unacknowledged traps count; 0 = all traps count',
-    `enabled`        TINYINT(1)      NOT NULL DEFAULT 1,
+    `only_unacked`         TINYINT(1)      NOT NULL DEFAULT 1
+                           COMMENT '1 = only unacknowledged traps count; 0 = all traps count',
+    `auto_ok_after_hours`  SMALLINT UNSIGNED NOT NULL DEFAULT 0
+                           COMMENT 'Auto-acknowledge if trap last seen more than N hours ago (0 = disabled)',
+    `enabled`              TINYINT(1)      NOT NULL DEFAULT 1,
     `created_at`     DATETIME        NOT NULL,
     `created_by`     VARCHAR(255)    DEFAULT NULL,
     `updated_at`     DATETIME        DEFAULT NULL,
@@ -179,3 +186,41 @@ ALTER TABLE `snmptrap_monitor`
 ALTER TABLE `snmptrap_oid_override`
   ADD COLUMN IF NOT EXISTS `severity_rules` JSON DEFAULT NULL
   COMMENT 'Ordered array of {varbind_oid, op, value, severity} threshold rules; last entry with no varbind_oid is the default';
+
+-- Migration: deduplication and event counter (upgrade path for existing installations)
+ALTER TABLE `snmptrap`
+  ADD COLUMN IF NOT EXISTS `fingerprint`  VARCHAR(40)     DEFAULT NULL
+      COMMENT 'SHA1(host_address|trap_oid) for deduplication',
+  ADD COLUMN IF NOT EXISTS `event_count`  INT UNSIGNED    NOT NULL DEFAULT 1
+      COMMENT 'Incremented on duplicate while unacknowledged',
+  ADD COLUMN IF NOT EXISTS `last_seen_at` DATETIME(3)     DEFAULT NULL
+      COMMENT 'Most recent receive time (updated on duplicate)';
+ALTER TABLE `snmptrap`
+  ADD INDEX IF NOT EXISTS `idx_fingerprint` (`fingerprint`, `acknowledged`);
+
+-- Migration: auto-expiry per monitoring rule
+ALTER TABLE `snmptrap_monitor`
+  ADD COLUMN IF NOT EXISTS `auto_ok_after_hours` SMALLINT UNSIGNED NOT NULL DEFAULT 0
+  COMMENT 'Auto-acknowledge if trap last seen more than N hours ago (0 = disabled)';
+
+-- -------------------------------------------------------------------------
+-- Satellite registry (HTTP ingest forwarders)
+-- -------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `snmptrap_satellite` (
+    `id`            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `satellite_id`  VARCHAR(64)     NOT NULL,
+    `display_name`  VARCHAR(128)    DEFAULT NULL,
+    `last_seen_at`  DATETIME(3)     DEFAULT NULL COMMENT 'Last trap received from this satellite',
+    `last_beacon_at` DATETIME(3)   DEFAULT NULL COMMENT 'Last heartbeat received',
+    `last_ip`       VARCHAR(45)     DEFAULT NULL,
+    `version`       VARCHAR(32)     DEFAULT NULL,
+    `trap_count`    BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `created_at`    DATETIME(3)     NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_satellite_id` (`satellite_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Migration: satellite column on snmptrap
+ALTER TABLE `snmptrap`
+  ADD COLUMN IF NOT EXISTS `satellite` VARCHAR(64) DEFAULT NULL
+  COMMENT 'Satellite ID if trap was forwarded via HTTP ingest';

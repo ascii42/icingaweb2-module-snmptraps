@@ -1,0 +1,40 @@
+[Unit]
+Description=autossh DB tunnel for snmptraps satellite (%I)
+Documentation=https://github.com/ascii42/icingaweb2-module-snmptraps
+After=network-online.target
+Wants=network-online.target
+
+# Wait until the tunnel is up before starting the daemon
+Before=snmptraps-daemon.service
+
+[Service]
+User=icinga
+Group=icinga
+Restart=always
+RestartSec=15
+
+# AUTOSSH_GATETIME=0: don't require successful connection on first try (good for boot)
+Environment=AUTOSSH_GATETIME=0
+Environment=AUTOSSH_LOGFILE=/var/log/icingaweb2/snmptraps-autossh.log
+
+# Instance name (%I) = central server hostname, e.g.:
+#   systemctl enable --now 'snmptraps-autossh@central.example.com'
+#
+# Tunnel: local port 5664 -> central DB port (5432 for PostgreSQL, 3306 for MySQL)
+# Edit -L 5664:localhost:5432 to match your central DB port and address.
+# The SSH user "snmptraps-tunnel" on the central server should have no shell and
+# only permit port forwarding (see authorized_keys options in README).
+ExecStart=/usr/bin/autossh -M 0 -N \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes \
+  -o StrictHostKeyChecking=accept-new \
+  -i /etc/icingaweb2/modules/snmptraps/tunnel_id_ed25519 \
+  -L 5664:localhost:5432 \
+  snmptraps-tunnel@%I
+
+# Increase open file limit for persistent connections
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target

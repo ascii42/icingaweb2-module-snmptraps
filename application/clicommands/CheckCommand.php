@@ -6,11 +6,13 @@ use Icinga\Application\Config;
 use Icinga\Cli\Command;
 
 /**
- * Check SNMP trap monitoring rules
+ * Check SNMP trap monitoring rules and satellites
  *
  * Usage:
  *   icingacli snmptraps check rule --id 1
  *   icingacli snmptraps check rule --name "Firewall Cluster"
+ *   icingacli snmptraps check host --host 10.0.0.1
+ *   icingacli snmptraps check satellite --satellite sat-01
  */
 class CheckCommand extends Command
 {
@@ -24,15 +26,17 @@ class CheckCommand extends Command
      *
      * OPTIONS
      *
-     *   --id    ID     Monitor rule ID from snmptrap_monitor table
-     *   --name  NAME   Monitor rule name (alternative to --id)
+     *   --id             ID     Monitor rule ID from snmptrap_monitor table
+     *   --name           NAME   Monitor rule name (alternative to --id)
+     *   --include-acked         Include acknowledged traps (overrides rule's only_unacked setting)
      */
     public function ruleAction(): void
     {
         $pdo = $this->_buildPdo();
 
-        $id       = $this->params->get('id');
-        $ruleName = $this->params->get('name');
+        $id           = $this->params->get('id');
+        $ruleName     = $this->params->get('name');
+        $includeAcked = $this->params->get('include-acked') !== null;
 
         if ($id !== null) {
             $stmt = $pdo->prepare('SELECT * FROM snmptrap_monitor WHERE id = ?');
@@ -41,17 +45,17 @@ class CheckCommand extends Command
             $stmt = $pdo->prepare('SELECT * FROM snmptrap_monitor WHERE name = ?');
             $stmt->execute([$ruleName]);
         } else {
-            echo "UNKNOWN: Specify --id or --name\n";
+            echo "[UNKNOWN] Specify --id or --name\n";
             exit(3);
         }
 
         $rule = $stmt->fetch();
         if (!$rule) {
-            echo "UNKNOWN: Monitor rule not found\n";
+            echo "[UNKNOWN] Monitor rule not found\n";
             exit(3);
         }
         if (!$rule['enabled']) {
-            echo "UNKNOWN: Monitor rule is disabled\n";
+            echo "[UNKNOWN] Monitor rule is disabled\n";
             exit(3);
         }
 
@@ -64,8 +68,12 @@ class CheckCommand extends Command
         $onlyUnacked   = (bool)(int)($rule['only_unacked'] ?? 1);
         $label         = $rule['name'];
 
+        if ($includeAcked) {
+            $onlyUnacked = false;
+        }
+
         if (empty($patterns)) {
-            echo "UNKNOWN: No host patterns defined in rule\n";
+            echo "[UNKNOWN] No host patterns defined in rule\n";
             exit(3);
         }
 
@@ -144,22 +152,22 @@ class CheckCommand extends Command
         );
 
         if ($critCount > 0) {
-            echo "CRITICAL: \"{$label}\": {$critCount} critical trap(s) ({$window}) | {$perfdata}\n";
+            echo "[CRITICAL] \"{$label}\": {$critCount} critical trap(s) ({$window}) | {$perfdata}\n";
             exit(2);
         }
         if ($warnCount > 0) {
-            echo "WARNING: \"{$label}\": {$warnCount} warning trap(s) ({$window}) | {$perfdata}\n";
+            echo "[WARNING] \"{$label}\": {$warnCount} warning trap(s) ({$window}) | {$perfdata}\n";
             exit(1);
         }
         if ($unknCount > 0) {
-            echo "UNKNOWN: \"{$label}\": {$unknCount} unknown trap(s) ({$window}) | {$perfdata}\n";
+            echo "[UNKNOWN] \"{$label}\": {$unknCount} unknown trap(s) ({$window}) | {$perfdata}\n";
             exit(3);
         }
         if ($matched > 0) {
-            echo "OK: \"{$label}\": {$matched} info trap(s) ({$window}) | {$perfdata}\n";
+            echo "[OK] \"{$label}\": {$matched} info trap(s) ({$window}) | {$perfdata}\n";
             exit(0);
         }
-        echo "OK: No Traps found ({$window}) | {$perfdata}\n";
+        echo "[OK] No Traps found ({$window}) | {$perfdata}\n";
         exit(0);
     }
 
@@ -176,6 +184,7 @@ class CheckCommand extends Command
      *   --hours           Lookback window in hours (default: 2)
      *   --severity        Minimum severity: debug|info|notice|warning|error|critical|alert|emergency (default: warning)
      *   --unacked         Only count unacknowledged traps: 0|1 (default: 1)
+     *   --include-acked   Include acknowledged traps (overrides --unacked)
      *   --oid             Only count traps whose OID starts with this prefix
      *   --short           One-line summary output instead of per-trap lines
      *   --all             Show all traps regardless of severity (overrides --severity)
@@ -194,12 +203,17 @@ class CheckCommand extends Command
         $host         = $this->params->getRequired('host');
         $hours        = (int)$this->params->get('hours', 2);
         $unacked      = (bool)(int)$this->params->get('unacked', 1);
+        $includeAcked = $this->params->get('include-acked') !== null;
         $oidFilter    = $this->params->get('oid', null);
         $short        = $this->params->get('short') !== null;
         $all          = $this->params->get('all') !== null;
         $lastTrapOnly = $this->params->get('last-trap-only') !== null;
         $resetOnOk    = $this->params->get('reset-on-ok') !== null;
         $minSev       = $all ? 'debug' : $this->params->get('severity', 'warning');
+
+        if ($includeAcked) {
+            $unacked = false;
+        }
 
         $pdo = $this->_buildPdo();
 
@@ -363,6 +377,237 @@ class CheckCommand extends Command
         exit($overallExitCode);
     }
 
+    /**
+     * Check a satellite forwarder's heartbeat beacon status.
+     *
+     * USAGE
+     *
+     *   icingacli snmptraps check satellite --satellite ID [OPTIONS]
+     *
+     * OPTIONS
+     *
+     *   --satellite      Satellite ID as configured in SATELLITE_ID (required)
+     *   --warn-minutes   Warn if no beacon received within this many minutes (default: 10)
+     *   --crit-minutes   Critical if no beacon received within this many minutes (default: 60)
+     */
+    public function satelliteAction(): void
+    {
+        $satId    = $this->params->getRequired('satellite');
+        $warnMins = (int)$this->params->get('warn-minutes', 10);
+        $critMins = (int)$this->params->get('crit-minutes', 60);
+
+        $pdo  = $this->_buildPdo();
+        $stmt = $pdo->prepare('SELECT * FROM snmptrap_satellite WHERE satellite_id = ?');
+        $stmt->execute([$satId]);
+        $sat = $stmt->fetch();
+
+        if (!$sat) {
+            echo "[UNKNOWN] Satellite '{$satId}' not found — no beacon or trap received yet\n";
+            exit(3);
+        }
+
+        $trapCount  = (int)($sat['trap_count'] ?? 0);
+        $lastBeacon = $sat['last_beacon_at'] ?? null;
+
+        if (!$lastBeacon) {
+            $perfdata = "beacon_age_seconds=U trap_count={$trapCount}";
+            echo "[UNKNOWN] Satellite '{$satId}' has never sent a beacon | {$perfdata}\n";
+            exit(3);
+        }
+
+        $beaconTime = strtotime($lastBeacon);
+        if ($beaconTime === false) {
+            echo "[UNKNOWN] Satellite '{$satId}' — cannot parse beacon timestamp\n";
+            exit(3);
+        }
+
+        $ageSeconds = max(0, time() - $beaconTime);
+        $warnSecs   = $warnMins * 60;
+        $critSecs   = $critMins * 60;
+
+        $perfdata = sprintf(
+            'beacon_age_seconds=%d;%d;%d trap_count=%d',
+            $ageSeconds,
+            $warnSecs,
+            $critSecs,
+            $trapCount
+        );
+
+        $ageStr = $ageSeconds < 60
+            ? "{$ageSeconds}s"
+            : (floor($ageSeconds / 60) . 'min');
+
+        if ($ageSeconds >= $critSecs) {
+            echo "[CRITICAL] Satellite '{$satId}' last beacon {$ageStr} ago"
+                . " (threshold: {$critMins}min) | {$perfdata}\n";
+            exit(2);
+        }
+        if ($ageSeconds >= $warnSecs) {
+            echo "[WARNING] Satellite '{$satId}' last beacon {$ageStr} ago"
+                . " (threshold: {$warnMins}min) | {$perfdata}\n";
+            exit(1);
+        }
+
+        echo "[OK] Satellite '{$satId}' last beacon {$ageStr} ago,"
+            . " {$trapCount} trap(s) forwarded | {$perfdata}\n";
+        exit(0);
+    }
+
+    /**
+     * Check Redis health: connectivity, queue depth, memory usage.
+     *
+     * USAGE
+     *
+     *   icingacli snmptraps check redis [OPTIONS]
+     *
+     * OPTIONS
+     *
+     *   --host      Redis host (default: from daemon.conf, fallback 127.0.0.1)
+     *   --port      Redis port (default: from daemon.conf, fallback 6381)
+     *   --password  Redis password (default: from daemon.conf)
+     *   --db        Redis DB index (default: 0)
+     *   --key       Queue list key to check depth of (default: snmptraps:incoming)
+     *   --warn      Queue depth warning threshold (default: 1000)
+     *   --crit      Queue depth critical threshold (default: 5000)
+     */
+    public function redisAction(): void
+    {
+        $daemonConf = '/etc/icingaweb2/modules/snmptraps/daemon.conf';
+        $ini        = @parse_ini_file($daemonConf, true) ?: [];
+
+        $host  = (string)$this->params->get('host',     $ini['redis']['host']     ?? '127.0.0.1');
+        $port  = (int)$this->params->get('port',        $ini['redis']['port']     ?? 6381);
+        $pass  = (string)$this->params->get('password', $ini['redis']['password'] ?? '');
+        $db    = (int)$this->params->get('db',          $ini['redis']['db']       ?? 0);
+        $key   = (string)$this->params->get('key',      $ini['redis']['list_key'] ?? 'snmptraps:incoming');
+        $warnQ = (int)$this->params->get('warn', 1000);
+        $critQ = (int)$this->params->get('crit', 5000);
+
+        $perfdata = "queue_depth=U;{$warnQ};{$critQ};0 memory_mb=U uptime_seconds=U connected_clients=U";
+
+        try {
+            $sock = @fsockopen($host, $port, $errno, $errstr, 2.0);
+            if ($sock === false) {
+                throw new \RuntimeException("Cannot connect to {$host}:{$port}: {$errstr} ({$errno})");
+            }
+            stream_set_timeout($sock, 2);
+
+            if ($pass !== '') {
+                $resp = $this->_rCmd($sock, ['AUTH', $pass]);
+                if ($resp !== 'OK') {
+                    throw new \RuntimeException("AUTH failed");
+                }
+            }
+            if ($db !== 0) {
+                $this->_rCmd($sock, ['SELECT', (string)$db]);
+            }
+
+            $this->_rCmd($sock, ['PING']);
+
+            $queueDepth = (int)$this->_rCmd($sock, ['LLEN', $key]);
+            $infoRaw    = (string)$this->_rCmd($sock, ['INFO', 'all']);
+            fclose($sock);
+
+            $info = [];
+            foreach (explode("\n", $infoRaw) as $line) {
+                $line = trim($line);
+                if ($line === '' || $line[0] === '#') {
+                    continue;
+                }
+                [$k, $v] = array_pad(explode(':', $line, 2), 2, '');
+                $info[trim($k)] = trim($v);
+            }
+
+            $memBytes  = (int)($info['used_memory'] ?? 0);
+            $memMb     = round($memBytes / 1048576, 1);
+            $uptimeSec = (int)($info['uptime_in_seconds'] ?? 0);
+            $clients   = (int)($info['connected_clients'] ?? 0);
+            $version   = $info['redis_version'] ?? '?';
+
+            $perfdata = sprintf(
+                'queue_depth=%d;%d;%d;0 memory_mb=%.1f uptime_seconds=%d connected_clients=%d',
+                $queueDepth, $warnQ, $critQ, $memMb, $uptimeSec, $clients
+            );
+
+            $uptimeStr = $uptimeSec < 60 ? "{$uptimeSec}s"
+                : ($uptimeSec < 3600 ? floor($uptimeSec / 60) . 'min'
+                : (floor($uptimeSec / 3600) . 'h'));
+
+            if ($queueDepth >= $critQ) {
+                echo "[CRITICAL] Redis {$host}:{$port} queue={$queueDepth} (crit>={$critQ}) | {$perfdata}\n";
+                exit(2);
+            }
+            if ($queueDepth >= $warnQ) {
+                echo "[WARNING] Redis {$host}:{$port} queue={$queueDepth} (warn>={$warnQ}) | {$perfdata}\n";
+                exit(1);
+            }
+
+            echo "[OK] Redis {$version} at {$host}:{$port},"
+                . " queue={$queueDepth}, mem={$memMb}MB, uptime={$uptimeStr} | {$perfdata}\n";
+            exit(0);
+
+        } catch (\RuntimeException $e) {
+            echo "[CRITICAL] Redis at {$host}:{$port} unreachable: " . $e->getMessage() . " | {$perfdata}\n";
+            exit(2);
+        }
+    }
+
+    /** Minimal inline Redis command sender (RESP protocol). */
+    private function _rCmd($sock, array $args): mixed
+    {
+        $cmd = '*' . count($args) . "\r\n";
+        foreach ($args as $a) {
+            $cmd .= '$' . strlen((string)$a) . "\r\n" . $a . "\r\n";
+        }
+        fwrite($sock, $cmd);
+        return $this->_rRead($sock);
+    }
+
+    private function _rRead($sock): mixed
+    {
+        $line = rtrim((string)fgets($sock, 4096), "\r\n");
+        if ($line === '') {
+            return null;
+        }
+        $type = $line[0];
+        $data = substr($line, 1);
+        switch ($type) {
+            case '+':
+                return $data;
+            case '-':
+                throw new \RuntimeException("Redis error: {$data}");
+            case ':':
+                return (int)$data;
+            case '$':
+                $len = (int)$data;
+                if ($len === -1) {
+                    return null;
+                }
+                $bulk = '';
+                $need = $len + 2;
+                while (strlen($bulk) < $need) {
+                    $chunk = fread($sock, $need - strlen($bulk));
+                    if ($chunk === false || $chunk === '') {
+                        break;
+                    }
+                    $bulk .= $chunk;
+                }
+                return rtrim($bulk, "\r\n");
+            case '*':
+                $n = (int)$data;
+                if ($n === -1) {
+                    return null;
+                }
+                $arr = [];
+                for ($i = 0; $i < $n; $i++) {
+                    $arr[] = $this->_rRead($sock);
+                }
+                return $arr;
+            default:
+                throw new \RuntimeException("Unknown Redis reply type: {$line}");
+        }
+    }
+
     /** Collapse newlines and runs of whitespace so messages stay on a single output line. */
     private function _oneliner(string $msg): string
     {
@@ -411,7 +656,7 @@ class CheckCommand extends Command
                 \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
             ]);
         } catch (\PDOException $e) {
-            echo "UNKNOWN: DB connection failed: " . $e->getMessage() . "\n";
+            echo "[UNKNOWN] DB connection failed: " . $e->getMessage() . "\n";
             exit(3);
         }
     }

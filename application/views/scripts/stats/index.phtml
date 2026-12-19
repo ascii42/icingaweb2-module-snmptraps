@@ -1,0 +1,186 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls">
+  <?= $this->tabs ?>
+</div>
+<div class="content">
+
+<?php
+$sevColors = [
+    'emergency' => '#B71C1C', 'alert'   => '#E53935', 'critical' => '#FF5722',
+    'error'     => '#FF9800', 'warning' => '#FFC107', 'notice'   => '#D4E157',
+    'info'      => '#43A047', 'debug'   => '#78909C', 'unknown'  => '#8E24AA',
+];
+?>
+
+<!-- Summary strip -->
+<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-bottom:1.5rem">
+  <?php foreach ([
+      [$this->translate('Total Traps'),       $this->total,   '#4a90d9'],
+      [$this->translate('Unacknowledged'),    $this->unacked, '#e74c3c'],
+      [$this->translate('Acknowledged'),      $this->acked,   '#27ae60'],
+      [$this->translate('Deduplicated hits'), $this->deduped, '#8e44ad'],
+  ] as [$label, $val, $col]): ?>
+  <div style="background:var(--low-sat-blue,#2a3450);border-radius:6px;padding:1rem 1.25rem;border-top:3px solid <?= $col ?>">
+    <div style="font-size:1.9em;font-weight:bold;color:<?= $col ?>"><?= number_format((int)$val) ?></div>
+    <div style="color:#aaa;font-size:.85em;margin-top:.2rem"><?= $label ?></div>
+  </div>
+  <?php endforeach ?>
+</div>
+
+<!-- Traps per day (30 days) -->
+<h3 style="margin-top:0"><?= $this->translate('Traps per Day (last 30 days)') ?></h3>
+<div style="position:relative;height:150px;margin-bottom:1.5rem">
+  <canvas id="chart-daily"></canvas>
+</div>
+
+<!-- Traps per hour (24 h) -->
+<h3><?= $this->translate('Traps per Hour (last 24 hours)') ?></h3>
+<div style="position:relative;height:150px;margin-bottom:1.5rem">
+  <canvas id="chart-hourly"></canvas>
+</div>
+
+<!-- Severity doughnut + top unacked senders -->
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:2rem;margin-bottom:1.5rem">
+  <div>
+    <h3 style="margin-top:0"><?= $this->translate('Traps by Severity') ?></h3>
+    <div style="position:relative;height:200px">
+      <canvas id="chart-sev"></canvas>
+    </div>
+  </div>
+  <div>
+    <h3 style="margin-top:0"><?= $this->translate('Top Unacknowledged Senders') ?></h3>
+    <div style="position:relative;height:200px">
+      <canvas id="chart-unacked-senders"></canvas>
+    </div>
+  </div>
+</div>
+
+<!-- Top senders / top types tables -->
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:2rem">
+<div>
+<h3 style="margin-top:0"><?= $this->translate('Top 10 Trap Senders') ?></h3>
+<?php if (empty($this->topSenders)): ?>
+<p class="nothing-to-display"><?= $this->translate('No data yet.') ?></p>
+<?php else: ?>
+<table class="common-table" style="width:100%">
+  <thead><tr><th>#</th><th><?= $this->translate('Host') ?></th><th style="text-align:right"><?= $this->translate('Traps') ?></th></tr></thead>
+  <tbody>
+  <?php $rank = 1; foreach ($this->topSenders as $row): ?>
+  <tr>
+    <td style="color:#aaa;width:1.5em"><?= $rank++ ?></td>
+    <td>
+      <a href="<?= $this->href('snmptraps/event', ['host_address' => $row['ip']]) ?>">
+        <?= $this->escape($row['host']) ?>
+      </a>
+      <?php if ($row['host'] !== $row['ip']): ?>
+      <br><small class="description"><?= $this->escape($row['ip']) ?></small>
+      <?php endif ?>
+    </td>
+    <td style="text-align:right;font-weight:bold"><?= number_format($row['cnt']) ?></td>
+  </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+</div>
+
+<div>
+<h3 style="margin-top:0"><?= $this->translate('Top 10 Trap Types') ?></h3>
+<?php if (empty($this->topTypes)): ?>
+<p class="nothing-to-display"><?= $this->translate('No data yet.') ?></p>
+<?php else: ?>
+<table class="common-table" style="width:100%">
+  <thead><tr><th>#</th><th><?= $this->translate('Trap') ?></th><th style="text-align:right"><?= $this->translate('Count') ?></th></tr></thead>
+  <tbody>
+  <?php $rank = 1; foreach ($this->topTypes as $row): ?>
+  <tr>
+    <td style="color:#aaa;width:1.5em"><?= $rank++ ?></td>
+    <td>
+      <?= $this->escape($row['name']) ?>
+      <?php if ($row['name'] !== $row['oid']): ?>
+      <br><small class="description"><?= $this->escape($row['oid']) ?></small>
+      <?php endif ?>
+    </td>
+    <td style="text-align:right;font-weight:bold"><?= number_format($row['cnt']) ?></td>
+  </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>
+<?php endif ?>
+</div>
+</div>
+
+<script>
+(function() {
+  var dailyData   = <?= json_encode($this->dailyData) ?>;
+  var hourlyData  = <?= json_encode($this->timeData) ?>;
+  var sevData     = <?= json_encode($this->sevData) ?>;
+  var unackedData = <?= json_encode($this->topUnackedSenders) ?>;
+  var sevColors   = <?= json_encode($sevColors) ?>;
+
+  var gridColor = '#1e2a35';
+  var tickColor = '#777';
+
+  function barOpts(labels, data, color) {
+    return {
+      type: 'bar',
+      data: {
+        labels: labels,
+        datasets: [{ data: data, backgroundColor: color, borderRadius: 2, borderSkipped: false }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { ticks: { color: tickColor, maxRotation: 45, font: { size: 10 } }, grid: { color: gridColor } },
+          y: { beginAtZero: true, ticks: { color: tickColor, precision: 0 }, grid: { color: gridColor } }
+        }
+      }
+    };
+  }
+
+  function renderCharts() {
+    new Chart(document.getElementById('chart-daily'),
+      barOpts(dailyData.map(function(r){return r.bucket;}),
+              dailyData.map(function(r){return r.cnt;}), '#4a90d9'));
+
+    new Chart(document.getElementById('chart-hourly'),
+      barOpts(hourlyData.map(function(r){return r.bucket;}),
+              hourlyData.map(function(r){return r.cnt;}), '#27ae60'));
+
+    new Chart(document.getElementById('chart-sev'), {
+      type: 'doughnut',
+      data: {
+        labels: sevData.map(function(r){return r.severity;}),
+        datasets: [{
+          data:            sevData.map(function(r){return r.cnt;}),
+          backgroundColor: sevData.map(function(r){return sevColors[r.severity] || '#888';})
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { position: 'right', labels: { color: '#bbb', boxWidth: 12, font: { size: 11 } } }
+        }
+      }
+    });
+
+    new Chart(document.getElementById('chart-unacked-senders'),
+      barOpts(unackedData.map(function(r){return r.host;}),
+              unackedData.map(function(r){return r.cnt;}), '#e74c3c'));
+  }
+
+  if (typeof Chart !== 'undefined') {
+    renderCharts();
+  } else {
+    var s = document.createElement('script');
+    s.src = <?= json_encode((string)$this->href('snmptraps/event/chartjs')) ?>;
+    s.onload = renderCharts;
+    document.head.appendChild(s);
+  }
+}());
+</script>
+
+</div>

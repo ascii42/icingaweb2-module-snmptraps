@@ -168,11 +168,37 @@ class ConfigController extends Controller
                     'mib_dir'                => trim($post['mib_dir']                ?? '/etc/icingaweb2/modules/snmptraps/mibs'),
                     'resolve_hostnames'      => empty($post['resolve_hostnames'])     ? '0' : '1',
                     'filter_reload_interval' => max(5, (int)($post['filter_reload_interval'] ?? 60)),
+                    'dedup_enabled'          => empty($post['dedup_enabled'])         ? '0' : '1',
                 ]);
                 $cfg->setSection('snmpv3', [
                     'accept_any' => empty($post['v3_accept_any']) ? '0' : '1',
                 ]);
+                $cfg->setSection('spool', [
+                    'type'     => in_array($post['spool_type'] ?? '', ['none', 'file', 'redis'], true)
+                                  ? $post['spool_type'] : 'none',
+                    'dir'      => trim($post['spool_dir'] ?? '/var/spool/icingatrap') ?: '/var/spool/icingatrap',
+                    'fallback' => ($post['spool_fallback'] ?? '') === 'file' ? 'file' : 'none',
+                ]);
+                $cfg->setSection('redis', [
+                    'host'     => trim($post['redis_host'] ?? '127.0.0.1') ?: '127.0.0.1',
+                    'port'     => max(1, min(65535, (int)($post['redis_port'] ?? 6381))),
+                    'password' => $post['redis_password'] ?? '',
+                    'list_key' => trim($post['redis_list_key'] ?? 'snmptraps:incoming') ?: 'snmptraps:incoming',
+                    'db'       => max(0, min(15, (int)($post['redis_db'] ?? 0))),
+                ]);
                 $cfg->saveIni();
+
+                // Auto-create spool directory when file spool or file fallback is configured
+                $needsSpoolDir = ($post['spool_type'] ?? '') === 'file'
+                    || ($post['spool_fallback'] ?? '') === 'file';
+                $spoolNote = '';
+                if ($needsSpoolDir) {
+                    $spoolNote = $this->ensureSpoolDir(
+                        trim($post['spool_dir'] ?? '/var/spool/icingatrap') ?: '/var/spool/icingatrap',
+                        trim($post['daemon_user']  ?? 'icinga'),
+                        trim($post['daemon_group'] ?? 'icinga')
+                    );
+                }
 
                 $wantAutostart = !empty($post['autostart']);
                 exec('/usr/bin/sudo /bin/systemctl ' . ($wantAutostart ? 'enable' : 'disable')
@@ -181,12 +207,12 @@ class ConfigController extends Controller
                 if (!empty($post['save_restart'])) {
                     exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
                     if ($rc === 0) {
-                        Notification::success($this->translate('Daemon configuration saved and daemon restarted.'));
+                        Notification::success($this->translate('Daemon configuration saved and daemon restarted.') . $spoolNote);
                     } else {
-                        Notification::warning($this->translate('Configuration saved, but restart failed: ') . implode(' ', $out));
+                        Notification::warning($this->translate('Configuration saved, but restart failed: ') . implode(' ', $out) . $spoolNote);
                     }
                 } else {
-                    Notification::success($this->translate('Daemon configuration saved. Restart the daemon to apply changes.'));
+                    Notification::success($this->translate('Daemon configuration saved. Restart the daemon to apply changes.') . $spoolNote);
                 }
                 $this->redirectNow(Url::fromPath('snmptraps/config/daemon'));
             }
@@ -273,8 +299,61 @@ class ConfigController extends Controller
     }
 
     // -------------------------------------------------------------------------
+    // Tab: Satellites
+    // -------------------------------------------------------------------------
+    public function satelliteAction(): void
+    {
+        $this->_initTabs('satellite');
+        $cfg = Config::module('snmptraps');
+
+        $satellites = [];
+        try {
+            $pdo = $this->buildPdo($cfg->getSection('database'));
+            $satellites = $pdo->query(
+                "SELECT satellite_id, display_name, last_seen_at, last_beacon_at,
+                        last_ip, version, trap_count, created_at
+                   FROM snmptrap_satellite
+                  ORDER BY last_beacon_at DESC, last_seen_at DESC"
+            )->fetchAll(\PDO::FETCH_ASSOC);
+        } catch (\Throwable $e) {
+            $this->view->dbError = $e->getMessage();
+        }
+
+        $this->view->satellites = $satellites;
+        $this->view->now        = time();
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
+
+    private function ensureSpoolDir(string $dir, string $user, string $group): string
+    {
+        $incoming = $dir . '/incoming';
+
+        // Already exists — nothing to do
+        if (is_dir($incoming)) {
+            return '';
+        }
+
+        // mkdir -p covers both $dir and $dir/incoming in one shot
+        $out = []; $rc = 0;
+        exec('/usr/bin/sudo /bin/mkdir -p ' . escapeshellarg($incoming) . ' 2>&1', $out, $rc);
+        if ($rc !== 0) {
+            return ' ' . sprintf(
+                $this->translate('Warning: could not create spool directory %s: %s'),
+                $dir, implode(' ', $out)
+            );
+        }
+
+        // Set ownership so the daemon user can write
+        exec('/usr/bin/sudo /bin/chown -R '
+            . escapeshellarg($user . ':' . $group) . ' '
+            . escapeshellarg($dir) . ' 2>&1');
+        exec('/usr/bin/sudo /bin/chmod 750 ' . escapeshellarg($incoming) . ' 2>&1');
+
+        return ' ' . sprintf($this->translate('Spool directory %s created.'), $dir);
+    }
 
     private function tryRestartDaemon(): string
     {
@@ -302,6 +381,10 @@ class ConfigController extends Controller
             ->add('housekeeping', [
                 'label' => $this->translate('Housekeeping'),
                 'url'   => Url::fromPath('snmptraps/config/housekeeping'),
+            ])
+            ->add('satellite', [
+                'label' => $this->translate('Satellites'),
+                'url'   => Url::fromPath('snmptraps/config/satellite'),
             ])
             ->activate($active);
     }

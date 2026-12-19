@@ -76,6 +76,16 @@ if ($isEdit) {
   </div>
 
   <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Auto-expiry Hours') ?></label></div>
+    <input type="number" name="auto_ok_after_hours" min="0" max="8760"
+           value="<?= (int)($rule['auto_ok_after_hours'] ?? 0) ?>"
+           style="width:80px">
+    <p class="description">
+      <?= $this->translate('Auto-acknowledge unacknowledged traps from matching hosts that have not been repeated for this many hours. 0 = disabled. Works best with deduplication enabled.') ?>
+    </p>
+  </div>
+
+  <div class="control-group">
     <div class="control-label-group"><label for="cb-only-unacked"><?= $this->translate('Only Unacknowledged') ?></label></div>
     <input type="checkbox" id="cb-only-unacked" name="only_unacked" value="1" class="sr-only"
            <?= (!isset($rule['only_unacked']) || $rule['only_unacked']) ? 'checked' : '' ?>>

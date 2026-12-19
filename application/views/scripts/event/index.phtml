@@ -162,12 +162,32 @@ $_limFilterQ = array_merge($this->filters, ['q' => $this->search]);
         <td><input type="checkbox" name="ids[]" value="<?= (int)$trap['id'] ?>"></td>
         <?php endif ?>
         <td><?= (int)$trap['id'] ?></td>
-        <td class="trap-time"><?= $this->escape(substr($trap['received_at'], 0, 19)) ?></td>
-        <td class="trap-host"><?= $this->escape($trap['host_name'] ?: $trap['host_address']) ?></td>
+        <td class="trap-time">
+          <?php $isDedup = !empty($trap['event_count']) && (int)$trap['event_count'] > 1 && !empty($trap['last_seen_at']); ?>
+          <?= $this->escape(substr($isDedup ? $trap['last_seen_at'] : $trap['received_at'], 0, 19)) ?>
+          <?php if ($isDedup): ?>
+          <br><small style="color:#888;font-size:.82em"><?= $this->translate('first') ?>: <?= $this->escape(substr($trap['received_at'], 0, 16)) ?></small>
+          <?php endif ?>
+        </td>
+        <td class="trap-host">
+          <?= $this->escape($trap['host_name'] ?: $trap['host_address']) ?>
+          <?php if (!empty($trap['satellite'])): ?>
+          <span class="badge" style="background:#2a7d6f;font-size:.7em;vertical-align:middle;margin-left:4px"
+                title="<?= sprintf($this->translate('Forwarded via satellite: %s'), $this->escape($trap['satellite'])) ?>">
+            via <?= $this->escape($trap['satellite']) ?>
+          </span>
+          <?php endif ?>
+        </td>
         <td>
           <a href="<?= $this->href('snmptraps/event/show', ['id' => $trap['id']]) ?>">
             <?= $this->escape($trap['trap_name'] ?: $trap['trap_oid']) ?>
           </a>
+          <?php if (!empty($trap['event_count']) && (int)$trap['event_count'] > 1): ?>
+          <span class="badge" style="background:#0070c0;font-size:.75em;vertical-align:middle;margin-left:4px"
+                title="<?= sprintf($this->translate('Received %d times'), (int)$trap['event_count']) ?>">
+            &times;<?= (int)$trap['event_count'] ?>
+          </span>
+          <?php endif ?>
         </td>
         <td>
           <span class="badge severity-<?= $this->escape($trap['severity']) ?>">

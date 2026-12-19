@@ -146,6 +146,12 @@ class MibController extends Controller
             // Non-fatal — user can re-index via the MIB list
         }
 
+        try {
+            $this->backend->retroactiveOidResolution();
+        } catch (\Throwable $e) {
+            // Non-fatal
+        }
+
         Notification::success(sprintf(
             $this->translate('MIB "%s" imported. Review detected traps below and import as OID overrides.'),
             $filename

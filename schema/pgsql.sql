@@ -17,11 +17,15 @@ CREATE TABLE IF NOT EXISTS snmptrap (
     generic_trap    SMALLINT,
     specific_trap   INTEGER,
     severity        VARCHAR(20)     NOT NULL DEFAULT 'info'
-                    CHECK (severity IN ('info','warning','critical','unknown')),
+                    CHECK (severity IN ('debug','info','notice','warning','error','critical','alert','emergency','unknown')),
     message         TEXT,
     acknowledged    SMALLINT        NOT NULL DEFAULT 0,
     acknowledged_by VARCHAR(255),
-    acknowledged_at TIMESTAMP
+    acknowledged_at TIMESTAMP,
+    fingerprint     VARCHAR(40)     DEFAULT NULL,
+    event_count     INTEGER         NOT NULL DEFAULT 1,
+    last_seen_at    TIMESTAMP(3)    DEFAULT NULL,
+    satellite       VARCHAR(64)     DEFAULT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_snmptrap_received    ON snmptrap (received_at);
 CREATE INDEX IF NOT EXISTS idx_snmptrap_host        ON snmptrap (host_address);
@@ -29,6 +33,7 @@ CREATE INDEX IF NOT EXISTS idx_snmptrap_host_name   ON snmptrap (host_name);
 CREATE INDEX IF NOT EXISTS idx_snmptrap_oid         ON snmptrap (trap_oid);
 CREATE INDEX IF NOT EXISTS idx_snmptrap_severity    ON snmptrap (severity);
 CREATE INDEX IF NOT EXISTS idx_snmptrap_ack         ON snmptrap (acknowledged);
+CREATE INDEX IF NOT EXISTS idx_snmptrap_fingerprint ON snmptrap (fingerprint, acknowledged);
 
 -- -------------------------------------------------------------------------
 -- Variable bindings
@@ -106,8 +111,9 @@ CREATE TABLE IF NOT EXISTS snmptrap_monitor (
     min_severity    VARCHAR(20)     NOT NULL DEFAULT 'info'
                     CHECK (min_severity IN ('info','warning','critical','unknown')),
     lookback_hours  SMALLINT        NOT NULL DEFAULT 24,
-    only_unacked    SMALLINT        NOT NULL DEFAULT 1,
-    enabled         SMALLINT        NOT NULL DEFAULT 1,
+    only_unacked         SMALLINT        NOT NULL DEFAULT 1,
+    auto_ok_after_hours  SMALLINT        NOT NULL DEFAULT 0,
+    enabled              SMALLINT        NOT NULL DEFAULT 1,
     created_at      TIMESTAMP       NOT NULL,
     created_by      VARCHAR(255),
     updated_at      TIMESTAMP,
@@ -130,3 +136,41 @@ CREATE INDEX IF NOT EXISTS idx_oidmap_name ON snmptrap_oid_map (name);
 -- Migration: value-based severity rules per OID override
 ALTER TABLE snmptrap_oid_override
   ADD COLUMN IF NOT EXISTS severity_rules JSONB DEFAULT NULL;
+
+-- Migration: deduplication and event counter (upgrade path for existing installations)
+ALTER TABLE snmptrap
+  ADD COLUMN IF NOT EXISTS fingerprint   VARCHAR(40) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS event_count   INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS last_seen_at  TIMESTAMP(3) DEFAULT NULL;
+CREATE INDEX IF NOT EXISTS idx_snmptrap_fingerprint ON snmptrap (fingerprint, acknowledged);
+
+-- Migration: auto-expiry per monitoring rule
+ALTER TABLE snmptrap_monitor
+  ADD COLUMN IF NOT EXISTS auto_ok_after_hours SMALLINT NOT NULL DEFAULT 0;
+
+-- -------------------------------------------------------------------------
+-- Satellite registry (HTTP ingest forwarders)
+-- -------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS snmptrap_satellite (
+    id              BIGSERIAL       PRIMARY KEY,
+    satellite_id    VARCHAR(64)     NOT NULL,
+    display_name    VARCHAR(128)    DEFAULT NULL,
+    last_seen_at    TIMESTAMP(3)    DEFAULT NULL,
+    last_beacon_at  TIMESTAMP(3)    DEFAULT NULL,
+    last_ip         VARCHAR(45)     DEFAULT NULL,
+    version         VARCHAR(32)     DEFAULT NULL,
+    trap_count      BIGINT          NOT NULL DEFAULT 0,
+    created_at      TIMESTAMP(3)    NOT NULL DEFAULT NOW(),
+    CONSTRAINT uk_satellite_id UNIQUE (satellite_id)
+);
+
+-- Migration: extend severity CHECK for all severity levels
+ALTER TABLE snmptrap
+  DROP CONSTRAINT IF EXISTS snmptrap_severity_check;
+ALTER TABLE snmptrap
+  ADD CONSTRAINT snmptrap_severity_check
+  CHECK (severity IN ('debug','info','notice','warning','error','critical','alert','emergency','unknown'));
+
+-- Migration: satellite column on snmptrap
+ALTER TABLE snmptrap
+  ADD COLUMN IF NOT EXISTS satellite VARCHAR(64) DEFAULT NULL;

@@ -72,6 +72,14 @@
 
   <h3><?= $this->translate('Trap Processing') ?></h3>
   <div class="control-group">
+    <div class="control-label-group"><label for="cb-dedup"><?= $this->translate('Deduplication') ?></label></div>
+    <input type="checkbox" id="cb-dedup" name="dedup_enabled" value="1" class="sr-only"
+           <?= ($this->config->get('daemon','dedup_enabled','1') !== '0') ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-dedup" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-dedup"><?= $this->translate('Merge repeated traps (same host + OID) into one record and increment a counter') ?></label>
+    <p class="description"><?= $this->translate('When enabled, identical unacknowledged traps are consolidated rather than inserted as separate rows. Disable if you need every occurrence as an individual event.') ?></p>
+  </div>
+  <div class="control-group">
     <div class="control-label-group"><label><?= $this->translate('MIB Directory') ?></label></div>
     <input type="text" name="mib_dir"
            value="<?= $this->escape($this->config->get('daemon','mib_dir','/etc/icingaweb2/modules/snmptraps/mibs')) ?>">
@@ -92,6 +100,79 @@
     <span><?= $this->translate('seconds') ?></span>
     <p class="description"><?= $this->translate('How often the daemon re-reads trap filters from the database.') ?></p>
   </div>
+
+  <h3><?= $this->translate('Trap Buffering (Spool)') ?></h3>
+  <?php $spoolType = $this->config->get('spool','type','none'); ?>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Spool Type') ?></label></div>
+    <select name="spool_type" id="spool-type-sel">
+      <option value="none"  <?= $spoolType === 'none'  ? 'selected' : '' ?>><?= $this->translate('None — direct DB write (default)') ?></option>
+      <option value="file"  <?= $spoolType === 'file'  ? 'selected' : '' ?>><?= $this->translate('File — /var/spool/icingatrap') ?></option>
+      <option value="redis" <?= $spoolType === 'redis' ? 'selected' : '' ?>><?= $this->translate('Redis — dedicated instance') ?></option>
+    </select>
+    <p class="description"><?= $this->translate('Decouple UDP receive from DB writes. Use for high-volume environments (1000+ traps/min) or when the DB may be temporarily unavailable (e.g. satellite with autossh tunnel).') ?></p>
+  </div>
+
+  <div id="spool-file-cfg">
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Spool Directory') ?></label></div>
+      <input type="text" name="spool_dir"
+             value="<?= $this->escape($this->config->get('spool','dir','/var/spool/icingatrap')) ?>">
+      <p class="description"><?= $this->translate('Buffered trap files are written here and drained each loop iteration. Must be writable by the daemon user.') ?></p>
+    </div>
+  </div>
+
+  <div id="spool-redis-cfg">
+    <div class="control-group">
+      <div class="control-label-group"><label for="cb-redis-fallback"><?= $this->translate('File Fallback') ?></label></div>
+      <input type="checkbox" id="cb-redis-fallback" name="spool_fallback" value="file" class="sr-only"
+             <?= ($this->config->get('spool','fallback','none') === 'file') ? 'checked' : '' ?>>
+      <label class="toggle-switch" for="cb-redis-fallback" aria-hidden="true"><span class="toggle-slider"></span></label>
+      <label for="cb-redis-fallback"><?= $this->translate('Use file spool as fallback when Redis is unreachable') ?></label>
+      <p class="description"><?= $this->translate('Traps written to the file spool while Redis is down are flushed automatically once Redis recovers.') ?></p>
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Redis Host') ?></label></div>
+      <input type="text" name="redis_host"
+             value="<?= $this->escape($this->config->get('redis','host','127.0.0.1')) ?>"
+             placeholder="127.0.0.1">
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Redis Port') ?></label></div>
+      <input type="number" name="redis_port" min="1" max="65535" style="width:100px"
+             value="<?= (int)$this->config->get('redis','port',6381) ?>">
+      <p class="description"><?= $this->translate('Default: 6381 (see snmptraps-redis.conf.example for a dedicated Redis instance).') ?></p>
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('Redis Password') ?></label></div>
+      <input type="password" name="redis_password" autocomplete="new-password"
+             value="<?= $this->escape($this->config->get('redis','password','')) ?>"
+             placeholder="<?= $this->translate('Leave empty if no auth') ?>">
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('List Key') ?></label></div>
+      <input type="text" name="redis_list_key"
+             value="<?= $this->escape($this->config->get('redis','list_key','snmptraps:incoming')) ?>">
+    </div>
+    <div class="control-group">
+      <div class="control-label-group"><label><?= $this->translate('DB Index') ?></label></div>
+      <input type="number" name="redis_db" min="0" max="15" style="width:60px"
+             value="<?= (int)$this->config->get('redis','db',0) ?>">
+    </div>
+  </div>
+
+  <script>
+  (function () {
+    var sel = document.getElementById('spool-type-sel');
+    function update() {
+      var t = sel.value;
+      document.getElementById('spool-file-cfg').style.display  = (t === 'file')  ? '' : 'none';
+      document.getElementById('spool-redis-cfg').style.display = (t === 'redis') ? '' : 'none';
+    }
+    sel.addEventListener('change', update);
+    update();
+  }());
+  </script>
 
   <h3><?= $this->translate('SNMPv3') ?></h3>
   <div class="control-group">

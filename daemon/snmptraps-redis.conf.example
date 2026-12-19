@@ -1,0 +1,62 @@
+# snmptraps-redis.conf.example
+# ============================================================
+# Dedicated Redis instance for high-throughput SNMP trap spooling.
+#
+# This instance runs on port 6381 to avoid conflicting with any
+# existing Redis instance (default port 6379) or IcingaDB Redis
+# (default port 6380).
+#
+# Install (single-instance Redis):
+#   cp snmptraps-redis.conf.example /etc/redis/redis.conf
+#   chown redis:redis /var/log/redis/snmptraps-redis.log   # or let setup create it
+#   systemctl enable --now redis-server
+#
+# Automated setup (recommended):
+#   icingacli snmptraps setup redis --apply
+#
+# Activate in daemon.conf:
+#   [spool]
+#   type = redis
+#
+#   [redis]
+#   host     = 127.0.0.1
+#   port     = 6381
+#   password =
+#   list_key = snmptraps:incoming
+#   db       = 0
+# ============================================================
+
+# --- TCP ---
+bind 127.0.0.1
+port 6381
+protected-mode yes
+tcp-backlog 511
+timeout 0
+tcp-keepalive 300
+
+# --- General ---
+# Note: systemd service overrides daemonize to 'no' via --daemonize no on the CLI
+daemonize no
+supervised systemd
+loglevel notice
+logfile /var/log/redis/snmptraps-redis.log
+
+# --- Locale (required for Redis 8.x to avoid locale init failure) ---
+locale-collate "C"
+
+# --- Memory ---
+# The spool queue is transient — 256 MB is generous for all but the busiest environments.
+maxmemory 256mb
+# allkeys-lru ensures oldest entries are dropped if memory fills (spool overflow protection).
+maxmemory-policy allkeys-lru
+maxmemory-samples 5
+
+# --- Persistence: none needed for a pure spool queue ---
+# Traps not yet written to the database will be lost on Redis restart.
+# Use file spool as fallback if loss-free buffering during restart is required.
+save ""
+appendonly no
+
+# --- Security ---
+# Uncomment and set a strong password if the bind address is not 127.0.0.1.
+# requirepass changeme
