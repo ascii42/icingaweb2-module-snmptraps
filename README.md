@@ -22,17 +22,25 @@ An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Include
 
 ## Screenshots
 
-| Events list with trap histogram | MIB Management |
+| Events list with histogram | Event detail |
 |---|---|
-| ![Events](doc/screenshots/01-events-list.jpg) | ![MIB Management](doc/screenshots/02-mib-management.jpg) |
+| ![Events](doc/screenshots/01-events-list.png) | ![Event detail](doc/screenshots/02-event-detail.png) |
 
-| Filter Rules | Access Control |
+| MIB Management | MIB Converter |
 |---|---|
-| ![Filter Rules](doc/screenshots/03-filter-rules.jpg) | ![Access Control](doc/screenshots/04-access-control.jpg) |
+| ![MIB Management](doc/screenshots/03-mib-management.png) | ![MIB Converter](doc/screenshots/04-mib-convert.png) |
 
-| Monitoring Rules | MIB Converter |
+| Filter Rules | Edit Filter Rule |
 |---|---|
-| ![Monitoring Rules](doc/screenshots/05-monitoring-rules.jpg) | ![MIB Converter](doc/screenshots/06-mib-convert.jpg) |
+| ![Filter Rules](doc/screenshots/05-filter-rules.png) | ![Edit Filter Rule](doc/screenshots/06-filter-edit.png) |
+
+| Access Control | Monitoring Rules |
+|---|---|
+| ![Access Control](doc/screenshots/07-access-control.png) | ![Monitoring Rules](doc/screenshots/08-monitoring-rules.png) |
+
+| Daemon Configuration | |
+|---|---|
+| ![Daemon Configuration](doc/screenshots/09-daemon-config.png) | |
 
 ## Requirements
 
