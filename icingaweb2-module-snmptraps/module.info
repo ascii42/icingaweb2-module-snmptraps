@@ -1,7 +1,0 @@
-Module: snmptraps
-Version: 0.5.0
-Description: SNMP Trap Receiver
- Captures, filters, translates, and displays SNMP v1/v2c/v3 traps with built-in
- daemon, MIB management, ACL, filter engine, and value-based severity rules.
-Author: Felix Longardt
-License: MIT

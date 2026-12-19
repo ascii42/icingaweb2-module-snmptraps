@@ -5,11 +5,11 @@
 [![Monitoring](https://img.shields.io/badge/Monitoring-Icinga%2FNagios-blue.svg)](https://icinga.com/)
 [![Version](https://img.shields.io/badge/version-0.5.0-orange.svg)](module.info)
 
-An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Includes a built-in Python daemon — no dependency on `snmptrapd`. Traps are received, optionally filtered and enriched via MIB data, stored in MySQL/PostgreSQL, and exposed through a full web UI with acknowledgement workflow, role-based access control, and native Icinga check integration.
+An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Includes a built-in PHP daemon — no dependency on `snmptrapd`. Traps are received, optionally filtered and enriched via MIB data, stored in MySQL/PostgreSQL, and exposed through a full web UI with acknowledgement workflow, role-based access control, and native Icinga check integration.
 
 ## Features
 
-- **Built-in SNMP trap daemon** — Python daemon with SNMPv1, SNMPv2c, and SNMPv3 support; binds UDP 162, drops privileges after bind, parallel write workers
+- **Built-in SNMP trap daemon** — PHP daemon with SNMPv1, SNMPv2c, and SNMPv3 support; binds UDP 162, drops privileges after bind, parallel write workers
 - **MIB management** — upload standard ASN.1 MIB files via the web UI; OID names are resolved automatically at receive time
 - **OID overrides** — customise display name, severity mapping, and message template per OID without touching MIB files
 - **Pre-write filter rules** — drop, accept, or tag traps *before* they reach the database; rules have priority, AND conditions, and multiple operators
@@ -20,16 +20,28 @@ An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Include
 - **Housekeeping** — configurable trap retention, acknowledged-trap retention, and auto-acknowledgement; scheduleable via cron or run from the web UI
 - **Dashboard** — severity summary boxes and recent-traps quick view on the module landing page
 
+## Screenshots
+
+| Events list with trap histogram | MIB Management |
+|---|---|
+| ![Events](doc/screenshots/01-events-list.jpg) | ![MIB Management](doc/screenshots/02-mib-management.jpg) |
+
+| Filter Rules | Access Control |
+|---|---|
+| ![Filter Rules](doc/screenshots/03-filter-rules.jpg) | ![Access Control](doc/screenshots/04-access-control.jpg) |
+
+| Monitoring Rules | MIB Converter |
+|---|---|
+| ![Monitoring Rules](doc/screenshots/05-monitoring-rules.jpg) | ![MIB Converter](doc/screenshots/06-mib-convert.jpg) |
+
 ## Requirements
 
 | Component | Version |
 |-----------|---------|
 | IcingaWeb2 | 2.9+ |
 | PHP | 7.4+ |
+| PHP extensions | `pdo_mysql` or `pdo_pgsql`, `sockets`, `pcntl` |
 | MySQL / MariaDB **or** PostgreSQL | 5.7+ / 12+ |
-| Python 3 (daemon) | 3.8+ |
-| pysnmp | 4.4+ |
-| mysql-connector-python **or** psycopg2 | — |
 
 ## Installation
 
@@ -50,17 +62,7 @@ mysql -u root -p icingaweb2 < /usr/share/icingaweb2/modules/snmptraps/schema/mys
 psql -U icingaweb2 icingaweb2 < /usr/share/icingaweb2/modules/snmptraps/schema/pgsql.sql
 ```
 
-### 3. Install Python dependencies
-
-```bash
-# MySQL backend
-pip3 install pysnmp mysql-connector-python
-
-# PostgreSQL backend
-pip3 install pysnmp psycopg2-binary
-```
-
-### 4. Configure the daemon
+### 3. Configure the daemon
 
 ```bash
 cp /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-daemon.conf.example \
@@ -73,8 +75,8 @@ See [Daemon Configuration](#daemon-configuration) for all options.
 ### 5. Enable the systemd service
 
 ```bash
-cp /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-daemon.service \
-   /etc/systemd/system/
+cp /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-daemon-php.service \
+   /etc/systemd/system/snmptraps-daemon.service
 systemctl daemon-reload
 systemctl enable --now snmptraps-daemon
 ```
@@ -274,9 +276,9 @@ icingaweb2-module-snmptraps/
 │       ├── acl/index.phtml
 │       └── config/{index,daemon,database,housekeeping}.phtml
 ├── daemon/
-│   ├── snmptraps-daemon.py          # SNMP trap receiver daemon
+│   ├── snmptraps-daemon.php         # SNMP trap receiver daemon
 │   ├── snmptraps-daemon.conf.example
-│   └── snmptraps-daemon.service     # systemd unit
+│   └── snmptraps-daemon-php.service # systemd unit
 ├── library/Snmptraps/
 │   └── Backend/TrapBackend.php      # data access layer
 ├── schema/
@@ -316,7 +318,7 @@ icingaweb2-module-snmptraps/
 - Verify UDP 162 is reachable: `nc -zu <monitoring-host> 162`
 - Check the daemon log: `journalctl -u snmptraps-daemon -f`
 - Confirm the daemon is bound: `ss -ulnp | grep 162`
-- If running rootless, grant `CAP_NET_BIND_SERVICE`: `setcap cap_net_bind_service=+ep /usr/bin/python3`
+- If running rootless, grant `CAP_NET_BIND_SERVICE`: `setcap cap_net_bind_service=+ep /usr/bin/php`
 
 **OIDs not resolved to names:**
 - Upload the relevant MIB files via **MIB Management -> Upload MIB**
