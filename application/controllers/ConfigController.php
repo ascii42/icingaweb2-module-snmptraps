@@ -45,7 +45,7 @@ class ConfigController extends Controller
                     $this->buildPdo($cfg->getSection('database'));
                     Notification::success($this->translate(
                         'Configuration saved. Database connection successful.'
-                    ));
+                    ) . $this->tryRestartDaemon());
                 } catch (\Exception $e) {
                     Notification::error(
                         $this->translate('Configuration saved. Connection failed: ') . $e->getMessage()
@@ -55,14 +55,14 @@ class ConfigController extends Controller
                 try {
                     $pdo    = $this->buildPdo($cfg->getSection('database'));
                     $result = $this->initSchema($pdo, $cfg->get('database', 'type', 'mysql'));
-                    Notification::success($this->translate('Configuration saved. ') . $result);
+                    Notification::success($this->translate('Configuration saved. ') . $result . $this->tryRestartDaemon());
                 } catch (\Exception $e) {
                     Notification::error(
                         $this->translate('Configuration saved. Schema error: ') . $e->getMessage()
                     );
                 }
             } else {
-                Notification::success($this->translate('Database configuration saved.'));
+                Notification::success($this->translate('Database configuration saved.') . $this->tryRestartDaemon());
             }
 
             $this->redirectNow(Url::fromPath('snmptraps/config/database'));
@@ -276,6 +276,18 @@ class ConfigController extends Controller
     // Helpers
     // -------------------------------------------------------------------------
 
+    private function tryRestartDaemon(): string
+    {
+        exec('/usr/bin/sudo /bin/systemctl is-active snmptraps-daemon 2>/dev/null', $lines, $rc);
+        if ($rc !== 0) {
+            return '';
+        }
+        exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
+        return $rc === 0
+            ? ' ' . $this->translate('Daemon restarted automatically.')
+            : ' ' . $this->translate('Daemon restart failed: ') . implode(' ', $out);
+    }
+
     private function _initTabs(string $active): void
     {
         $this->view->tabs = $this->getTabs()
@@ -381,6 +393,28 @@ class ConfigController extends Controller
             throw new \RuntimeException("Schema file not found: {$sqlFile}");
         }
 
+        // For PostgreSQL: set explicit search path and verify CREATE privilege
+        if (!in_array($type, ['mysql', 'mariadb'])) {
+            $pdo->exec("SET search_path TO public");
+
+            $row = $pdo->query(
+                "SELECT current_user AS u, current_database() AS db, "
+                . "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create, "
+                . "(SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public') AS nspacl"
+            )->fetch();
+
+            $canCreate = in_array(strtolower((string)($row['can_create'] ?? '')), ['t', 'true', '1', 'on', 'yes'], true);
+            if (!$canCreate) {
+                throw new \RuntimeException(sprintf(
+                    'User "%s" lacks CREATE on schema public in database "%s" (ACL: %s). '
+                    . 'Connect as a PostgreSQL superuser to that database and run: '
+                    . '\c %s  —  GRANT CREATE ON SCHEMA public TO "%s";',
+                    $row['u'], $row['db'], $row['nspacl'] ?? 'null',
+                    $row['db'], $row['u']
+                ));
+            }
+        }
+
         $sql = file_get_contents($sqlFile);
         // Strip -- line comments before splitting
         $sql = preg_replace('/--[^\n]*\n/', "\n", $sql);
@@ -393,7 +427,10 @@ class ConfigController extends Controller
             } catch (\PDOException $e) {
                 // Skip failed SET statements (e.g. SET time_zone requires SUPER privilege)
                 if (!preg_match('/^\s*SET\s+/i', $stmt)) {
-                    throw $e;
+                    throw new \RuntimeException(
+                        substr($stmt, 0, 120) . ' — ' . $e->getMessage(),
+                        0, $e
+                    );
                 }
             }
         }

@@ -64,4 +64,16 @@
     <p class="description"><?= $this->translate('"Initialize Schema" uses CREATE TABLE IF NOT EXISTS and ALTER TABLE — safe to run multiple times.') ?></p>
   </div>
 </form>
+<script>
+(function () {
+    var typeEl = document.querySelector('select[name="db_type"]');
+    var portEl = document.querySelector('input[name="db_port"]');
+    if (!typeEl || !portEl) return;
+    typeEl.addEventListener('change', function () {
+        var p = parseInt(portEl.value, 10);
+        if (this.value === 'pgsql' && p === 3306) portEl.value = '5432';
+        if (this.value === 'mysql' && p === 5432) portEl.value = '3306';
+    });
+}());
+</script>
 </div>

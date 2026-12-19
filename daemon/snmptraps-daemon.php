@@ -761,7 +761,10 @@ function load_config(string $path): array
     if ($moduleConfig !== '' && is_readable($moduleConfig)) {
         $modIni = parse_ini_file($moduleConfig, true, INI_SCANNER_RAW);
         if ($modIni !== false) {
-            // Daemon and housekeeping settings managed via the web UI
+            // Daemon, database, and housekeeping settings managed via the web UI
+            foreach ($modIni['database'] ?? [] as $k => $v) {
+                $cfg['database'][(string)$k] = (string)$v;
+            }
             foreach ($modIni['daemon'] ?? [] as $k => $v) {
                 $cfg['daemon'][(string)$k] = (string)$v;
             }

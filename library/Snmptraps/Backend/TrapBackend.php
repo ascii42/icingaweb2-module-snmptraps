@@ -13,9 +13,18 @@ class TrapBackend
     /** @var \Zend_Db_Adapter_Abstract */
     protected $db;
 
-    public function __construct(\Zend_Db_Adapter_Abstract $db)
+    /** @var string  'mysql' or 'pgsql' */
+    protected $dbType = 'mysql';
+
+    public function __construct(\Zend_Db_Adapter_Abstract $db, string $dbType = 'mysql')
     {
-        $this->db = $db;
+        $this->db     = $db;
+        $this->dbType = $dbType;
+    }
+
+    protected function isPgsql(): bool
+    {
+        return $this->dbType === 'pgsql';
     }
 
     // -------------------------------------------------------------------------
@@ -52,7 +61,7 @@ class TrapBackend
 
         $db = \Zend_Db::factory($adapter, $params);
         $db->setFetchMode(\Zend_Db::FETCH_ASSOC);
-        return new static($db);
+        return new static($db, in_array($type, ['mysql', 'mariadb']) ? 'mysql' : 'pgsql');
     }
 
     public function getDb(): \Zend_Db_Adapter_Abstract
@@ -377,7 +386,11 @@ class TrapBackend
     {
         $select = $this->db->select()
             ->from('snmptrap', [
-                'bucket'   => new \Zend_Db_Expr("DATE_FORMAT(received_at, '%Y-%m-%d %H:00')"),
+                'bucket'   => new \Zend_Db_Expr(
+                    $this->isPgsql()
+                        ? "TO_CHAR(received_at, 'YYYY-MM-DD HH24:00')"
+                        : "DATE_FORMAT(received_at, '%Y-%m-%d %H:00')"
+                ),
                 'severity',
                 'cnt'      => new \Zend_Db_Expr('COUNT(*)'),
             ])

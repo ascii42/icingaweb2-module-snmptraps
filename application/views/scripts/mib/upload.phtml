@@ -9,10 +9,10 @@
 <?php endif ?>
 
 <form method="post" action="<?= $this->href('snmptraps/mib/upload') ?>" enctype="multipart/form-data"
-      class="icinga-form icinga-controls">
+      class="icinga-controls">
   <div class="control-group">
     <div class="control-label-group"><label><?= $this->translate('MIB File') ?> *</label></div>
-    <input type="file" name="mibfile" accept=".mib,.txt,.my,.conf" required>
+    <input type="file" name="mibfile" accept=".mib,.txt,.my,.conf" required class="mib-file-input">
     <p class="description">
       <?= $this->translate('Standard ASN.1 MIB file (.mib, .txt) or snmptt.conf file. After upload you can review and import the detected trap definitions as OID overrides.') ?>
     </p>

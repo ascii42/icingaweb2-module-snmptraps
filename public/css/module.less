@@ -216,6 +216,14 @@
 /* ----- MIB management ----- */
 table.common-table tr.disabled td { color: var(--text-color-light, rgba(255,255,255,0.4)); }
 
+/* File input: override icinga-controls' global input width so the native
+   "Choose File" button renders at its natural size instead of being clipped */
+input.mib-file-input {
+  width: auto !important;
+  max-width: none !important;
+  color: var(--text-color, #fff);
+}
+
 /* ----- Source code blocks (integration examples) ----- */
 pre.source-code {
   background: var(--low-sat-blue, #404d72); border: 1px solid var(--gray-lighter, #4b4b4b);
