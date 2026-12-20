@@ -72,6 +72,21 @@
 
   <h3><?= $this->translate('Trap Processing') ?></h3>
   <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Accepted SNMP Versions') ?></label></div>
+    <div style="display:flex;gap:2rem;flex-wrap:wrap">
+      <?php foreach ([['cb-v1','accept_v1','SNMPv1'],['cb-v2c','accept_v2c','SNMPv2c'],['cb-v3','accept_v3','SNMPv3']] as [$id,$name,$label]): ?>
+      <?php $checked = $this->config->get('daemon', $name, '1') !== '0'; ?>
+      <span style="display:inline-flex;align-items:center;gap:.4rem">
+        <input type="checkbox" id="<?= $id ?>" name="<?= $name ?>" value="1" class="sr-only"
+               <?= $checked ? 'checked' : '' ?>>
+        <label class="toggle-switch" for="<?= $id ?>" aria-hidden="true"><span class="toggle-slider"></span></label>
+        <label for="<?= $id ?>"><?= $label ?></label>
+      </span>
+      <?php endforeach ?>
+    </div>
+    <p class="description"><?= $this->translate('Disabling a version rejects ingest API calls for that version and causes the daemon to silently drop matching packets.') ?></p>
+  </div>
+  <div class="control-group">
     <div class="control-label-group"><label for="cb-dedup"><?= $this->translate('Deduplication') ?></label></div>
     <input type="checkbox" id="cb-dedup" name="dedup_enabled" value="1" class="sr-only"
            <?= ($this->config->get('daemon','dedup_enabled','1') !== '0') ? 'checked' : '' ?>>

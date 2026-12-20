@@ -35,6 +35,9 @@ TIMEOUT = 10
 # Log file for this handler (errors go here, not to syslog)
 LOG_FILE = "/var/log/snmptrapd-http-handler.log"
 
+# Set to True to log every raw trap received — useful for diagnosing parse issues
+DEBUG = False
+
 # ---------------------------------------------------------------------------
 
 import sys
@@ -59,44 +62,69 @@ def log(msg: str) -> None:
 
 def parse_trap(lines: list) -> dict | None:
     """
-    Parse snmptrapd handler stdin format.
+    Parse snmptrapd traphandle stdin format.
 
     snmptrapd writes the following to stdin for each trap:
       Line 1: hostname of sender (or IP if no reverse DNS)
-      Line 2: IP address [community string]
-      Line 3+: OID TypeStr: value  (one per line)
+      Line 2: transport address [community/security-name]
+              Modern format: "UDP: [IP]:port->[IP]:port [community]"
+              Legacy format: "IP [community]"
+      Line 3+: OID TypeTag: value  (one per varbind)
 
-    The snmpTrapOID.0 varbind (1.3.6.1.6.3.1.1.4.1.0) contains the trap OID.
-    For SNMPv1 traps, we fall back to the enterprise OID reconstructed from
-    the SNMPv2 compatibility varbinds added by snmptrapd.
+    snmpTrapOID.0 (1.3.6.1.6.3.1.1.4.1.0) contains the trap OID.
+    For SNMPv1 traps snmptrapd sets this from the enterprise OID + specific type.
     """
     if len(lines) < 2:
         return None
 
     hostname = lines[0].strip()
 
-    # Line 2 format: "IP-ADDRESS [COMMUNITY]" or just "IP-ADDRESS"
+    # --- Line 2: transport address ---
     addr_line = lines[1].strip()
-    host_address = addr_line.split()[0] if addr_line else hostname
-    # Strip IPv6 brackets: [::1] -> ::1
-    host_address = host_address.strip("[]")
 
-    # Extract community string from brackets on line 2
-    community = ""
-    m = re.search(r"\[([^\]]+)\]", addr_line)
-    if m:
-        community = m.group(1)
+    # Modern format: "UDP: [192.168.1.100]:51234->[10.0.0.1]:162 [community]"
+    # Also handles TCP, DTLS, etc.
+    udp_m = re.match(r'[A-Za-z]+:\s*\[([^\]]+)\]', addr_line)
+    if udp_m:
+        host_address = udp_m.group(1)  # first bracketed item = source IP
+    else:
+        # Legacy: "192.168.1.100 [community]"
+        host_address = addr_line.split()[0].strip('[]') if addr_line else hostname
 
-    trap_oid = None
-    varbinds = []
+    # Community / SNMPv3 security name extraction.
+    # Different net-snmp versions use different formats:
+    #   "UDP: [SRC]:port->[DST]:port [community]"  (bracketed)
+    #   "UDP: [SRC]:port->[DST]:port community"    (unbracketed, some versions)
+    #   "UDP: [SRC]:port->[DST]:port"              (absent, e.g. with disableAuthorization)
+    community = ''
 
-    # Pattern: ".1.2.3  INTEGER: 42" or "1.2.3 = STRING: hello"
+    # 1. Try bracketed value at the end that is not an IP/port
+    for bracket_val in reversed(re.findall(r'\[([^\]]+)\]', addr_line)):
+        if not re.match(r'^[\d.a-fA-F:]+(?::\d+)?$', bracket_val):
+            community = bracket_val
+            break
+
+    # 2. Try unbracketed trailing word after last ]:port  (many net-snmp versions)
+    if not community:
+        m = re.search(r'\]:\d+\s+(\S+)', addr_line)
+        if m:
+            val = m.group(1)
+            # Skip if it looks like an IP, [IP], or :port
+            if not re.match(r'^\[?[\d.a-fA-F:]+(?::\d+)?\]?$', val):
+                community = val
+
+    # --- Lines 3+: varbinds ---
+    # snmptrapd format: ".OID TypeTag: value"  (no "=" for traphandle; "=" used in snmpwalk)
     vb_pattern = re.compile(
-        r"^\.?([\d.]+)\s+"           # OID
-        r"(?:=\s*)?"                  # optional "= "
-        r"(?:[A-Za-z0-9\-]+:\s*)?"   # optional type tag
-        r"(.*)$"                      # value
+        r"^\.?([\d.]+)\s+"           # OID (group 1)
+        r"(?:=\s*)?"                  # optional "= " (some versions include it)
+        r"([A-Za-z][\w\-]*):\s*"     # type tag, e.g. "Timeticks" (group 2) — captured
+        r"(.*)$"                      # raw value (group 3)
     )
+
+    trap_oid  = None
+    enterprise_oid = None
+    varbinds  = []
 
     for line in lines[2:]:
         line = line.strip()
@@ -105,30 +133,46 @@ def parse_trap(lines: list) -> dict | None:
         m = vb_pattern.match(line)
         if not m:
             continue
+
         oid   = m.group(1)
-        value = m.group(2).strip()
+        typ   = m.group(2)
+        value = m.group(3).strip()
 
-        # Strip OID-type prefix from value: "OID: .1.3.6..." -> "1.3.6..."
-        value = re.sub(r"^OID:\s*\.?", "", value)
-        # Strip Timeticks: "(12345) ..." -> keep human part
-        value = re.sub(r"^Timeticks:\s*\(\d+\)\s*", "", value)
-        # Strip quoted strings: STRING: "hello" -> hello
-        value = re.sub(r'^"(.*)"$', r"\1", value)
+        # Type-specific cleanup
+        if typ == 'OID':
+            # "OID: .1.3.6.1..." -> "1.3.6.1..."
+            value = value.lstrip('.')
+        elif typ == 'Timeticks':
+            # "(12345) 0:02:03.45" -> "0:02:03.45"
+            value = re.sub(r'^\(\d+\)\s*', '', value)
+        elif typ == 'STRING':
+            # Remove surrounding quotes: '"hello world"' -> 'hello world'
+            if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+                value = value[1:-1]
+        elif typ in ('INTEGER', 'Counter32', 'Counter64', 'Gauge32', 'Gauge64',
+                     'Unsigned32', 'IpAddress', 'Network'):
+            pass  # keep numeric/address value as-is
+        elif typ == 'Hex-STRING':
+            pass  # keep hex representation
 
-        # snmpTrapOID.0
-        if oid in ("1.3.6.1.6.3.1.1.4.1.0", "snmpTrapOID.0"):
-            trap_oid = value.lstrip(".")
+        # snmpTrapOID.0 — the definitive trap OID for all SNMP versions
+        if oid in ('1.3.6.1.6.3.1.1.4.1.0', 'snmpTrapOID.0'):
+            trap_oid = value
+        # snmpTrapEnterprise.0 — SNMPv1 fallback (snmptrapd sets snmpTrapOID.0 from this)
+        elif oid == '1.3.6.1.6.3.1.1.4.3.0':
+            enterprise_oid = value
+        # snmpTrapCommunity.0 — added by snmptrapd for SNMPv1→v2 translation; use as fallback
+        elif oid == '1.3.6.1.6.3.18.1.4.0' and not community:
+            community = value
         else:
             varbinds.append({"oid": oid, "value": value})
 
+    # SNMPv1 fallback: snmptrapd should have set snmpTrapOID.0, but handle edge cases
     if not trap_oid:
-        # SNMPv1 compat: snmpTrapEnterprise.0 (1.3.6.1.6.3.1.1.4.3.0) or first OID
-        for vb in varbinds:
-            if vb["oid"] in ("1.3.6.1.6.3.1.1.4.3.0",):
-                trap_oid = vb["value"].lstrip(".")
-                break
-        if not trap_oid:
-            trap_oid = "0.0"  # unknown
+        trap_oid = enterprise_oid or "0.0"
+
+    # Infer SNMP version: snmptrapd injects snmpTrapEnterprise.0 only for v1 traps
+    snmp_version = 1 if enterprise_oid is not None else 2
 
     return {
         "satellite_id": SATELLITE_ID,
@@ -136,6 +180,7 @@ def parse_trap(lines: list) -> dict | None:
         "trap_oid":     trap_oid,
         "community":    community,
         "varbinds":     varbinds,
+        "snmp_version": snmp_version,
     }
 
 
@@ -152,10 +197,17 @@ def main() -> None:
     raw = sys.stdin.read()
     lines = raw.splitlines()
 
+    if DEBUG:
+        log(f"DEBUG raw input ({len(lines)} lines): {repr(raw[:500])}")
+
     trap = parse_trap(lines)
     if not trap:
         log(f"WARN could not parse trap data: {repr(raw[:200])}")
         sys.exit(0)
+
+    if DEBUG:
+        log(f"DEBUG parsed: host={trap['host_address']} oid={trap['trap_oid']} "
+            f"community={repr(trap['community'])} varbinds={len(trap['varbinds'])}")
 
     payload = json.dumps(trap).encode("utf-8")
     creds   = base64.b64encode(f"{ICINGA_USER}:{ICINGA_PASS}".encode()).decode()

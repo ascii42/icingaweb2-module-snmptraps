@@ -66,8 +66,61 @@ class Health extends HealthHook
             return;
         }
 
+        // Check satellite beacon freshness (WARNING only — satellites are external)
+        $satWarning = $this->getSatelliteWarning();
+        if ($satWarning !== null) {
+            $this->setState(self::STATE_WARNING);
+            $this->setMessage($satWarning);
+            return;
+        }
+
         $this->setState(self::STATE_OK);
         $this->setMessage('SNMP Traps daemon is running' . ($daemonDetail ? ' (' . $daemonDetail . ')' : ''));
+    }
+
+    private function getSatelliteWarning(): ?string
+    {
+        try {
+            $cfg   = Config::module('snmptraps');
+            $dbSec = $cfg->getSection('database');
+            $type  = strtolower($dbSec->get('type', 'mysql'));
+            $host  = $dbSec->get('host', 'localhost');
+            $port  = (int) $dbSec->get('port', 3306);
+            $name  = $dbSec->get('dbname', '');
+            $user  = $dbSec->get('username', '');
+            $pass  = $dbSec->get('password', '');
+
+            $dsn  = in_array($type, ['mysql', 'mariadb'])
+                ? "mysql:host={$host};port={$port};dbname={$name};charset=utf8mb4"
+                : "pgsql:host={$host};port={$port};dbname={$name};connect_timeout=3";
+            $pdo  = new \PDO($dsn, $user, $pass, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+            $rows = $pdo->query(
+                'SELECT satellite_id, last_beacon_at FROM snmptrap_satellite'
+            )->fetchAll(\PDO::FETCH_ASSOC);
+
+            if (empty($rows)) {
+                return null;
+            }
+
+            $now   = time();
+            $stale = [];
+            foreach ($rows as $row) {
+                if (empty($row['last_beacon_at'])) {
+                    $stale[] = $row['satellite_id'] . ' (no beacon yet)';
+                    continue;
+                }
+                $age = $now - (int) strtotime((string) $row['last_beacon_at']);
+                if ($age > 600) {
+                    $mins = round($age / 60);
+                    $stale[] = $row['satellite_id'] . " ({$mins}min ago)";
+                }
+            }
+
+            return empty($stale) ? null
+                : 'Satellite(s) missed heartbeat: ' . implode(', ', $stale);
+        } catch (Exception $e) {
+            return null; // satellite table may not exist yet
+        }
     }
 
     private function isDaemonRunning(?string &$detail): bool

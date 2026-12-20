@@ -28,6 +28,8 @@ class HealthController extends Controller
         $this->view->daemonStatus = $this->getDaemonStatus();
         $this->view->dbStatus     = $this->getDbStatus();
         $this->view->redisStatus  = $this->getRedisStatus();
+        $this->view->satellites   = $this->getSatellites();
+        $this->view->now          = time();
 
         $cfg = Config::module('snmptraps');
         $spoolSec  = $cfg->getSection('spool');
@@ -37,6 +39,22 @@ class HealthController extends Controller
         $this->view->spoolType        = $spoolType;
 
         $this->setAutorefreshInterval(30);
+    }
+
+    private function getSatellites(): array
+    {
+        try {
+            $backend = TrapBackend::fromConfig();
+            $db      = $backend->getDb();
+            return $db->fetchAll(
+                'SELECT satellite_id, display_name, last_beacon_at, last_seen_at,
+                        last_ip, version, trap_count
+                   FROM snmptrap_satellite
+                  ORDER BY last_beacon_at DESC, last_seen_at DESC'
+            ) ?: [];
+        } catch (\Exception $e) {
+            return [];
+        }
     }
 
     private function getDaemonStatus(): array

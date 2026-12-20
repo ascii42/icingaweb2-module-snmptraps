@@ -28,9 +28,11 @@ class FilterController extends Controller
             'url'   => Url::fromPath('snmptraps/filter'),
         ])->activate('filter');
 
-        $this->view->title     = $this->translate('Filter Rules');
-        $this->view->rules     = $this->backend->fetchFilterRules();
-        $this->view->canManage = $this->hasPermission('snmptraps/manage-filters');
+        $this->view->title          = $this->translate('Filter Rules');
+        $this->view->rules          = $this->backend->fetchFilterRules();
+        $this->view->canManage      = $this->hasPermission('snmptraps/manage-filters');
+        $this->view->defaultsCreated = (int) $this->params->get('defaults_created', -1);
+        $this->view->defaultsSkipped = (int) $this->params->get('defaults_skipped', 0);
     }
 
     // -------------------------------------------------------------------------
@@ -193,6 +195,202 @@ class FilterController extends Controller
         $enabled = (bool) $this->params->get('enabled', 1);
         $this->backend->toggleFilterRule($id, $enabled);
         $this->redirectNow(Url::fromPath('snmptraps/filter'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Load built-in default severity rules
+    // -------------------------------------------------------------------------
+    public function loaddefaultsAction(): void
+    {
+        $this->assertPermission('snmptraps/manage-filters');
+        $this->assertHttpMethod('POST');
+
+        $defaults  = $this->getDefaultSeverityRules();
+        $existing  = $this->backend->fetchFilterRules();
+        $existingNames = array_column($existing, 'name');
+        $username  = $this->Auth()->getUser()->getUsername();
+
+        $created = 0;
+        $skipped = 0;
+        foreach ($defaults as $rule) {
+            if (in_array($rule['name'], $existingNames, true)) {
+                $skipped++;
+                continue;
+            }
+            $rule['created_by'] = $username;
+            $rule['updated_by'] = $username;
+            $this->backend->saveFilterRule($rule, null);
+            $created++;
+        }
+
+        $this->redirectNow(Url::fromPath('snmptraps/filter', [
+            'defaults_created' => $created,
+            'defaults_skipped' => $skipped,
+        ]));
+    }
+
+    private function getDefaultSeverityRules(): array
+    {
+        $kw = function (string $word): array {
+            return ['field' => 'trap_name', 'operator' => 'contains', 'value' => $word];
+        };
+
+        return [
+            // Priority 900: Recovery / OK events → info
+            // First-match-wins means these run before all other defaults; a user rule at <900 overrides.
+            [
+                'name'        => 'Default: OK / Recovery',
+                'description' => 'Link-up, VPN/tunnel up, HA member back, AP up, service restored',
+                'priority'    => 900,
+                'enabled'     => 1,
+                'action'      => 'set_severity',
+                'action_param'=> 'info',
+                'match_mode'  => 'any',
+                'conditions'  => json_encode([
+                    // Generic up/restore keywords
+                    $kw('linkup'), $kw('tunup'), $kw('vpnup'), $kw('portup'), $kw('ifup'),
+                    $kw('tunnelup'),     // IPsec/SSL VPN: jnxIPsecVpnTunnelUp, sonicVpnTunnelUp, panGpTunnelUp
+                    $kw('memberup'),     // Fortinet HA: fgTrapHaMemberUp
+                    $kw('apup'),         // WiFi AP online: fgTrapWcApUp → "WcApUp"
+                    $kw('slaveback'),    // Fortinet HA: fgTrapHaSlaveBack
+                    $kw('phaseup'),      // Juniper IPsec: jnxIPsecVpnPhase1Up
+                    $kw('recovered'), $kw('restored'), $kw('cleared'), $kw('resolved'),
+                    $kw('online'), $kw('established'), $kw('connected'), $kw('recharged'),
+                    $kw('powerrestored'), $kw('resumed'), $kw('normalized'),
+                    $kw('joined'), $kw('synchronized'), $kw('activated'),
+                    $kw('dosattackstop'), // FortiADC fadcTrapDosAttackStop — attack ended
+                ]),
+            ],
+            // Priority 903: Config / notification events → notice
+            [
+                'name'        => 'Default: Notice / State Change',
+                'description' => 'Config changes, firmware updates, IP changes, reboots — noteworthy but non-alarming',
+                'priority'    => 903,
+                'enabled'     => 1,
+                'action'      => 'set_severity',
+                'action_param'=> 'notice',
+                'match_mode'  => 'any',
+                'conditions'  => json_encode([
+                    $kw('coldstart'), $kw('warmstart'), $kw('restart'), $kw('reboot'),
+                    // Config events: Fortinet fgFmTrapConfChange/fnTrapIpChange, Cisco ciscoConfigManEvent
+                    $kw('configchange'), $kw('configsave'), $kw('configload'), $kw('configmodif'),
+                    $kw('confchange'), $kw('configman'), $kw('ipchange'),
+                    // Package / firmware: Fortinet fgTrapIpsPkgUpdate
+                    $kw('pkgupdate'), $kw('fwupdate'), $kw('firmwareupdate'),
+                    // WiFi / WLAN station events (LANCOM)
+                    $kw('deassoc'), $kw('bssjoin'), $kw('bssstart'),
+                    $kw('registered'), $kw('deregistered'), $kw('initiated'),
+                ]),
+            ],
+            // Priority 910: Degradation, failures, HA events, resource alerts → warning
+            [
+                'name'        => 'Default: Warning (Down / Fail / Alarm)',
+                'description' => 'Link/port/tunnel down, failures, HA state, BGP/OSPF, CPU/mem, UPS on battery',
+                'priority'    => 910,
+                'enabled'     => 1,
+                'action'      => 'set_severity',
+                'action_param'=> 'warning',
+                'match_mode'  => 'any',
+                'conditions'  => json_encode([
+                    // Generic failure/degradation
+                    $kw('down'), $kw('fail'), $kw('error'), $kw('alarm'), $kw('loss'),
+                    $kw('timeout'), $kw('warn'), $kw('flap'), $kw('degrad'), $kw('mismatch'),
+                    $kw('expire'), $kw('denied'), $kw('deny'), $kw('rejected'), $kw('bypass'),
+                    $kw('overload'), $kw('overheat'), $kw('overtemp'), $kw('undertemp'),
+                    $kw('threshold'), $kw('exceed'), $kw('outage'), $kw('missing'),
+                    $kw('removed'), $kw('lost'), $kw('dead'),
+                    // Resource alerts: Fortinet fnTrap*/fgTrap*, FortiADC fadcTrap*, Cisco env
+                    $kw('memory'), $kw('cpu'), $kw('temp'), $kw('voltage'), $kw('fan'),
+                    $kw('powersupply'), $kw('conserve'), $kw('limit'), $kw('violate'),
+                    // HA / routing: all firewall vendors
+                    $kw('hastat'),     // fgTrapHaStateChange, panHaStatChange, sonicHaState, jnxHaState
+                    $kw('hafailover'), // sonicHaFailover, panHaFailover
+                    $kw('haswitch'),   // fgTrapHaSwitch
+                    $kw('bgp'),        // bgpBackwardTransition (bgpEstablished caught earlier as info via 'established')
+                    $kw('ospf'),       // OSPF neighbor state changes (all vendors)
+                    $kw('hsrp'),       // Cisco HSRP: ciscoHsrpStateChange
+                    $kw('vrrp'),       // Cisco/LANCOM VRRP: ciscoVrrpStateChange, lcsTrapsVrrp
+                    $kw('bfd'),        // BFD session: Fortinet fgTrapBfd
+                    // Connectivity / service
+                    $kw('disconnect'), // fgTrapFazDisconnect, general disconnect
+                    $kw('dlp'),        // Data loss prevention: fadcTrapDlpDetected
+                    $kw('urlblock'),   // URL filter block: fgTrapUrlBlock
+                    $kw('urlpattern'), // URL pattern violation: fadcTrapURLPattenViolate
+                    $kw('reputation'), // IP reputation: fadcTrapReputationViolateDetected
+                    // UPS: on battery (warning, not yet critical)
+                    $kw('onbattery'), $kw('utilityfail'),
+                    // Auth failure (not critical, but should be noticed)
+                    $kw('loginfail'), $kw('errlogin'), $kw('authfail'),
+                    // WiFi / WLAN
+                    $kw('assrej'), $kw('scan'), $kw('probe'),
+                ]),
+            ],
+            // Priority 920: Fatal failures, low battery, power loss → critical
+            [
+                'name'        => 'Default: Critical (Halt / Fatal / Low Battery)',
+                'description' => 'System halts, crashes, UPS low/failed battery, power failure, corrupt data',
+                'priority'    => 920,
+                'enabled'     => 1,
+                'action'      => 'set_severity',
+                'action_param'=> 'critical',
+                'match_mode'  => 'any',
+                'conditions'  => json_encode([
+                    $kw('halt'), $kw('crash'), $kw('fatal'), $kw('unreachable'), $kw('offline'),
+                    $kw('shutdown'), $kw('panic'), $kw('corrupt'),
+                    // UPS critical: APC (apcUPSOnBattery→warning, low=critical), Eaton, RFC 1628
+                    $kw('lowbattery'), $kw('batterylow'), $kw('batterybad'),
+                    $kw('batteryreplace'), $kw('batteryfail'), $kw('batteryneeds'),
+                    // Power failure (complete loss, not just on battery)
+                    $kw('powerout'), $kw('powerfail'), $kw('powerloss'), $kw('powerdown'),
+                ]),
+            ],
+            // Priority 925: Security threats detected by IPS/IDS, AV, WAF, FW → alert
+            [
+                'name'        => 'Default: Alert / Security Threat',
+                'description' => 'IPS/IDS/WAF detections, AV threats, DDoS/flood, brute-force, SQL injection, XSS',
+                'priority'    => 925,
+                'enabled'     => 1,
+                'action'      => 'set_severity',
+                'action_param'=> 'alert',
+                'match_mode'  => 'any',
+                'conditions'  => json_encode([
+                    // IPS/IDS: Cisco ciscoIdsAlarm, Fortinet fgTrapIpsSignature/IpsAnomaly,
+                    //          SonicWall sonicIpsDetect/sonicIpsBlock, Juniper jnxIpsAlarm
+                    $kw('intrusion'), $kw('attack'), $kw('exploit'), $kw('shellcode'),
+                    $kw('bruteforce'), $kw('idsalert'), $kw('idsalarm'), $kw('ipsalert'),
+                    $kw('signature'), $kw('anomaly'), $kw('ipsdetect'), $kw('ipsblock'),
+                    // Web attacks: FortiADC fadcTrapXSSAttack, fadcTrapSQLInjectionAttack
+                    $kw('injection'), $kw('xss'), $kw('csrf'),
+                    // DDoS / flood: FortiADC fadcTrapDdos*, fadcTrapDosAttackStart
+                    $kw('ddos'), $kw('flood'), $kw('portscan'),
+                    // PAN-OS panThreat; FortiADC reputation/threat detections
+                    $kw('threat'),
+                    // Bot / detection events: FortiADC fadcTrapBotDetected, SonicWall sonicBotAlert
+                    $kw('botdetect'), $kw('bot'),
+                    // AV: McAfee/Trellix, Symantec, ESET, Trend Micro, Kaspersky, Sophos
+                    //     Fortinet fgTrapAvVirus; SonicWall sonicAvDetect
+                    $kw('virus'), $kw('malware'), $kw('trojan'), $kw('worm'),
+                    $kw('infected'), $kw('quarantine'), $kw('virusdetect'), $kw('avdetect'),
+                    $kw('spyware'), $kw('adware'),
+                    // PAN-OS / Fortinet sandbox: panWildfire, FortiSandbox
+                    $kw('wildfire'),
+                ]),
+            ],
+            // Priority 928: Ransomware / catastrophic → emergency
+            [
+                'name'        => 'Default: Emergency / Ransomware',
+                'description' => 'Ransomware or catastrophic AV/security events requiring immediate action',
+                'priority'    => 928,
+                'enabled'     => 1,
+                'action'      => 'set_severity',
+                'action_param'=> 'emergency',
+                'match_mode'  => 'any',
+                'conditions'  => json_encode([
+                    $kw('ransomware'), $kw('cryptolocker'), $kw('cryptovirus'),
+                    $kw('catastrophic'), $kw('systemhalt'),
+                ]),
+            ],
+        ];
     }
 
     // -------------------------------------------------------------------------

@@ -84,6 +84,43 @@ function fmtUptime(int $secs): string {
     <?php endif ?>
   </div>
 
+  <?php if (!empty($this->satellites)):
+    $WARN_SECS = 600;
+    $CRIT_SECS = 3600;
+    foreach ($this->satellites as $sat):
+      $bTs  = $sat['last_beacon_at'] ? strtotime($sat['last_beacon_at']) : null;
+      $bAge = $bTs ? max(0, $this->now - $bTs) : null;
+      if ($bAge === null)         { $satState = 'state-warning'; $satLabel = '?'; $satNote = $this->translate('No beacon yet'); }
+      elseif ($bAge <= $WARN_SECS){ $satState = 'state-ok';      $satLabel = 'OK';   $satNote = floor($bAge/60) . 'min ago'; }
+      elseif ($bAge <= $CRIT_SECS){ $satState = 'state-warning'; $satLabel = 'WARN'; $satNote = floor($bAge/60) . 'min ago'; }
+      else                        { $satState = 'state-critical'; $satLabel = 'CRIT'; $satNote = floor($bAge/3600) . 'h ago'; }
+  ?>
+  <div class="health-card <?= $satState ?>">
+    <h3><?= $this->translate('Satellite') ?>: <?= $this->escape($sat['display_name'] ?: $sat['satellite_id']) ?></h3>
+    <div class="health-kv-row">
+      <div class="health-kv">
+        <span class="val"><?= $satLabel ?></span>
+        <span class="key"><?= $this->translate('Status') ?></span>
+      </div>
+      <div class="health-kv">
+        <span class="val"><?= $this->escape($satNote) ?></span>
+        <span class="key"><?= $this->translate('Last Beacon') ?></span>
+      </div>
+      <div class="health-kv">
+        <span class="val"><?= number_format((int)($sat['trap_count'] ?? 0)) ?></span>
+        <span class="key"><?= $this->translate('Traps') ?></span>
+      </div>
+      <?php if (!empty($sat['last_ip'])): ?>
+      <div class="health-kv">
+        <span class="val" style="font-size:.95em"><?= $this->escape($sat['last_ip']) ?></span>
+        <span class="key">IP</span>
+      </div>
+      <?php endif ?>
+    </div>
+  </div>
+  <?php endforeach ?>
+  <?php endif ?>
+
   <?php if ($this->redisConfigured): ?>
   <!-- Redis -->
   <?php $redisCardState = $redis['ok'] ? 'state-ok' : ($this->redisFallback ? 'state-warning' : 'state-critical') ?>

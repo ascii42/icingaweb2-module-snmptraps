@@ -75,14 +75,33 @@ $conditions = ($rule !== null && !empty($rule['conditions'])) ? $rule['condition
       <?php endforeach ?>
     </select>
   </div>
-  <?php $curActionParam = $rule['action_param'] ?? ''; ?>
+  <?php
+    $curAction      = $rule['action'] ?? 'drop';
+    $curActionParam = $rule['action_param'] ?? '';
+    $severities = ['debug','info','notice','warning','error','critical','alert','emergency','unknown'];
+    $curSeverity = in_array($curActionParam, $severities, true) ? $curActionParam : 'warning';
+  ?>
 
-  <!-- Generic param: shown for set_severity / add_tag -->
-  <div class="control-group" id="action-param-group">
-    <div class="control-label-group"><label><?= $this->translate('Action Parameter') ?></label></div>
-    <input type="text" id="action-param-input" name="action_param"
-           value="<?= $this->escape($curActionParam) ?>">
-    <p class="description"><?= $this->translate('Severity for set_severity; tag text for add_tag') ?></p>
+  <!-- Hidden: always submitted; all param controls sync into this -->
+  <input type="hidden" name="action_param" id="action-param-input"
+         value="<?= $this->escape($curActionParam) ?>">
+
+  <!-- Severity selector: shown for set_severity -->
+  <div class="control-group" id="severity-param-group" style="display:none">
+    <div class="control-label-group"><label><?= $this->translate('Severity') ?></label></div>
+    <select id="severity-param-select">
+      <?php foreach ($severities as $sev): ?>
+      <option value="<?= $sev ?>" <?= $curSeverity === $sev ? 'selected' : '' ?>><?= $sev ?></option>
+      <?php endforeach ?>
+    </select>
+  </div>
+
+  <!-- Tag input: shown for add_tag -->
+  <div class="control-group" id="tag-param-group" style="display:none">
+    <div class="control-label-group"><label><?= $this->translate('Tag') ?></label></div>
+    <input type="text" id="tag-param-input"
+           value="<?= $this->escape($curAction === 'add_tag' ? $curActionParam : '') ?>">
+    <p class="description"><?= $this->translate('Tag text to attach to matching traps') ?></p>
   </div>
 
   <!-- Merge target: shown when action = merge -->
@@ -162,6 +181,7 @@ $conditions = ($rule !== null && !empty($rule['conditions'])) ? $rule['condition
 
 <script>
 const fields = <?= json_encode(array_keys($fields)) ?>;
+const fieldLabels = <?= json_encode(array_values($fields)) ?>;
 const operators = <?= json_encode(array_keys($operators)) ?>;
 const operatorLabels = <?= json_encode(array_values($operators)) ?>;
 
@@ -181,7 +201,7 @@ document.getElementById('add-condition').addEventListener('click', function() {
   const row = document.createElement('div');
   row.className = 'condition-row';
 
-  let fieldOpts = fields.map(f => `<option value="${f}">${f}</option>`).join('');
+  let fieldOpts = fields.map((f, i) => `<option value="${f}">${fieldLabels[i]}</option>`).join('');
   let opOpts = operators.map((o, i) => `<option value="${o}">${operatorLabels[i]}</option>`).join('');
 
   row.innerHTML = `
@@ -201,30 +221,51 @@ document.addEventListener('click', function(e) {
   }
 });
 
-// Sync merge-strategy select + OID input -> action_param hidden value
+// All param controls write into the hidden action_param field
+const hiddenParam = document.getElementById('action-param-input');
+
+// Merge: strategy select + OID input -> hidden
 function syncMergeParam() {
-  const sel   = document.getElementById('merge-strategy-sel');
-  const oid   = document.getElementById('merge-oid-input');
-  const param = document.getElementById('action-param-input');
+  const sel = document.getElementById('merge-strategy-sel');
+  const oid = document.getElementById('merge-oid-input');
   if (sel.value === '__specific') {
     oid.style.display = '';
-    param.value = oid.value;
+    hiddenParam.value = oid.value;
   } else {
     oid.style.display = 'none';
-    param.value = sel.value;
+    hiddenParam.value = sel.value;
   }
 }
 document.getElementById('merge-strategy-sel').addEventListener('change', syncMergeParam);
 document.getElementById('merge-oid-input').addEventListener('input', syncMergeParam);
 
-// Show/hide action_param vs merge-target group based on action
+// Severity select -> hidden
+document.getElementById('severity-param-select').addEventListener('change', function() {
+  hiddenParam.value = this.value;
+});
+
+// Tag input -> hidden
+document.getElementById('tag-param-input').addEventListener('input', function() {
+  hiddenParam.value = this.value;
+});
+
+// Show the right param group and sync hidden field
 document.getElementById('action-select').addEventListener('change', function() {
-  const pg = document.getElementById('action-param-group');
-  const mg = document.getElementById('merge-target-group');
-  const isMerge = this.value === 'merge';
-  pg.style.display = ['set_severity', 'add_tag'].includes(this.value) ? '' : 'none';
-  mg.style.display = isMerge ? '' : 'none';
-  if (isMerge) syncMergeParam();
+  const spg = document.getElementById('severity-param-group');
+  const tpg = document.getElementById('tag-param-group');
+  const mg  = document.getElementById('merge-target-group');
+  spg.style.display = this.value === 'set_severity' ? '' : 'none';
+  tpg.style.display = this.value === 'add_tag'      ? '' : 'none';
+  mg.style.display  = this.value === 'merge'         ? '' : 'none';
+  if (this.value === 'set_severity') {
+    hiddenParam.value = document.getElementById('severity-param-select').value;
+  } else if (this.value === 'add_tag') {
+    hiddenParam.value = document.getElementById('tag-param-input').value;
+  } else if (this.value === 'merge') {
+    syncMergeParam();
+  } else {
+    hiddenParam.value = '';
+  }
 });
 document.getElementById('action-select').dispatchEvent(new Event('change'));
 

@@ -76,6 +76,10 @@ class ApiController extends Controller
         $trapOid     = trim($data['trap_oid'] ?? '');
         $community   = trim($data['community'] ?? '');
         $varbinds    = is_array($data['varbinds'] ?? null) ? $data['varbinds'] : [];
+        $snmpVersion = (int)($data['snmp_version'] ?? 2);
+        if (!in_array($snmpVersion, [1, 2, 3], true)) {
+            $snmpVersion = 2;
+        }
 
         if ($hostAddress === '' || $trapOid === '') {
             $this->apiError(422, 'host_address and trap_oid are required');
@@ -88,7 +92,14 @@ class ApiController extends Controller
             $isPg    = strtolower($cfg->get('database', 'type', 'mysql')) === 'pgsql';
             $sourceIp = $this->getRequest()->getServer('REMOTE_ADDR', '');
 
-            $deduped = $this->insertTrap($pdo, $isPg, $satelliteId, $hostAddress, $trapOid, $community, $varbinds);
+            // Check per-version accept flags (default: enabled)
+            $versionKey = ['', 'accept_v1', 'accept_v2c', 'accept_v3'][$snmpVersion];
+            if ($cfg->get('daemon', $versionKey, '1') === '0') {
+                $this->apiError(403, "SNMPv{$snmpVersion} traps are disabled");
+                return;
+            }
+
+            $deduped = $this->insertTrap($pdo, $isPg, $satelliteId, $hostAddress, $trapOid, $community, $varbinds, $snmpVersion);
 
             if ($satelliteId !== '') {
                 $this->upsertSatellite($pdo, $isPg, $satelliteId, $sourceIp, null, true);
@@ -174,7 +185,8 @@ class ApiController extends Controller
         string $hostAddress,
         string $trapOid,
         string $community,
-        array  $varbinds
+        array  $varbinds,
+        int    $snmpVersion = 2
     ): bool {
         $falseLit = $isPg ? 'FALSE' : '0';
 
@@ -208,13 +220,17 @@ class ApiController extends Controller
             return true;
         }
 
+        // Derive severity: name heuristics first, then filter rules
+        $severity = $this->nameBasedSeverity($trapName) ?? 'info';
+        $severity = $this->applyFilterRules($pdo, $trapName, $trapOid, $community, $hostAddress, $severity, $varbinds);
+
         // Insert new trap
         $pdo->prepare(
             "INSERT INTO snmptrap
-               (host_address, host_name, community, trap_oid, trap_name, severity,
+               (host_address, host_name, community, snmp_version, trap_oid, trap_name, severity,
                 received_at, acknowledged, fingerprint, event_count, last_seen_at, satellite)
-             VALUES (?, ?, ?, ?, ?, 'unknown', NOW(), {$falseLit}, ?, 1, NULL, ?)"
-        )->execute([$hostAddress, $hostAddress, $community, $trapOid, $trapName, $fingerprint, $satParam]);
+             VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), {$falseLit}, ?, 1, NULL, ?)"
+        )->execute([$hostAddress, $hostAddress, $community, $snmpVersion, $trapOid, $trapName, $severity, $fingerprint, $satParam]);
 
         $trapId = $isPg
             ? (int) $pdo->query("SELECT lastval()")->fetchColumn()
@@ -222,9 +238,10 @@ class ApiController extends Controller
 
         if ($trapId > 0 && !empty($varbinds)) {
             $stmtVb  = $pdo->prepare(
-                "INSERT INTO snmptrap_varbind (trap_id, oid, oid_name, value) VALUES (?, ?, ?, ?)"
+                "INSERT INTO snmptrap_varbind (trap_id, position, oid, oid_name, value) VALUES (?, ?, ?, ?, ?)"
             );
             $stmtOid = $pdo->prepare("SELECT name FROM snmptrap_oid_map WHERE oid = ?");
+            $pos = 0;
             foreach ($varbinds as $vb) {
                 if (!is_array($vb)) {
                     continue;
@@ -235,11 +252,94 @@ class ApiController extends Controller
                 }
                 $stmtOid->execute([$vbOid]);
                 $nameRow = $stmtOid->fetch(\PDO::FETCH_ASSOC);
-                $stmtVb->execute([$trapId, $vbOid, $nameRow ? $nameRow['name'] : $vbOid, $vb['value'] ?? '']);
+                $stmtVb->execute([$trapId, $pos++, $vbOid, $nameRow ? $nameRow['name'] : $vbOid, $vb['value'] ?? '']);
             }
         }
 
         return false;
+    }
+
+    private function nameBasedSeverity(string $trapName): ?string
+    {
+        if ($trapName === '' || str_starts_with($trapName, '1.3.6')) {
+            return null;
+        }
+        $lower = strtolower($trapName);
+        $okWords   = ['linkup', 'tunup', 'vpnup', 'portup', 'ifup', 'recover', 'restored',
+                      'established', 'connected', 'resume', 'clear'];
+        $critWords = ['halt', 'emergency', 'crash', 'fatal', 'unreachable', 'offline'];
+        $warnWords = ['down', 'fail', 'error', 'alarm', 'loss', 'timeout', 'cold', 'warm',
+                      'auth', 'exceed', 'thresh', 'flap', 'degrad', 'mismatch', 'expire',
+                      'drop', 'denied', 'reject', 'warn', 'miss', 'overheat', 'overtemp',
+                      'overflow', 'removed', 'lost'];
+        foreach ($okWords   as $w) { if (str_contains($lower, $w)) return 'info';     }
+        foreach ($critWords as $w) { if (str_contains($lower, $w)) return 'critical'; }
+        foreach ($warnWords as $w) { if (str_contains($lower, $w)) return 'warning';  }
+        return null;
+    }
+
+    private function applyFilterRules(
+        \PDO   $pdo,
+        string $trapName,
+        string $trapOid,
+        string $community,
+        string $hostAddress,
+        string $currentSeverity,
+        array  $varbinds
+    ): string {
+        try {
+            $rows = $pdo->query(
+                "SELECT conditions, action, action_param
+                   FROM snmptrap_filter_rule
+                  WHERE enabled = 1
+                  ORDER BY priority ASC"
+            )->fetchAll(\PDO::FETCH_ASSOC);
+        } catch (\Exception $e) {
+            return $currentSeverity;
+        }
+
+        $fields = [
+            'trap_name'    => $trapName,
+            'trap_oid'     => $trapOid,
+            'community'    => $community,
+            'host_address' => $hostAddress,
+        ];
+
+        $severitySet = false;
+        foreach ($rows as $row) {
+            $conditions = @json_decode((string)($row['conditions'] ?? ''), true);
+            if (!is_array($conditions) || empty($conditions)) {
+                continue;
+            }
+            $match = true;
+            foreach ($conditions as $cond) {
+                $field    = $cond['field']    ?? '';
+                $operator = $cond['operator'] ?? '';
+                $expected = (string)($cond['value'] ?? '');
+                $actual   = (string)($fields[$field] ?? '');
+                switch ($operator) {
+                    case 'equals':     $ok = strcasecmp($actual, $expected) === 0; break;
+                    case 'contains':   $ok = stripos($actual, $expected) !== false; break;
+                    case 'startswith': $ok = strncasecmp($actual, $expected, strlen($expected)) === 0; break;
+                    case 'endswith':   $ok = strcasecmp(substr($actual, -strlen($expected)), $expected) === 0; break;
+                    case 'regex':
+                        $ok = @preg_match('/' . str_replace('/', '\/', $expected) . '/i', $actual) === 1;
+                        break;
+                    default:           $ok = false;
+                }
+                if (!$ok) { $match = false; break; }
+            }
+            if (!$match) {
+                continue;
+            }
+            $action = $row['action']       ?? '';
+            $param  = $row['action_param'] ?? '';
+            if ($action === 'set_severity' && $param && !$severitySet) {
+                $currentSeverity = $param;
+                $severitySet = true;
+            }
+        }
+        return $currentSeverity;
     }
 
     private function upsertSatellite(

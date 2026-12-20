@@ -36,7 +36,7 @@ function sat_ago(string $ts, int $now): string {
 <p class="error"><?= $this->escape($this->dbError) ?></p>
 <?php elseif (empty($this->satellites)): ?>
 <p class="nothing-to-display">
-  <?= $this->translate('No satellites registered yet. Install snmptrapd-http-handler.py and snmptrapd-beacon.py on your satellite and configure SATELLITE_ID.') ?>
+  <?= $this->translate('No satellites registered yet. Install snmptraps-receiver.py and snmptrapd-beacon.py on your satellite and configure SATELLITE_ID.') ?>
 </p>
 <?php else: ?>
 
@@ -51,6 +51,7 @@ function sat_ago(string $ts, int $now): string {
       <th><?= $this->translate('Version') ?></th>
       <th style="text-align:right"><?= $this->translate('Traps') ?></th>
       <th><?= $this->translate('Registered') ?></th>
+      <th></th>
     </tr>
   </thead>
   <tbody>
@@ -98,6 +99,17 @@ function sat_ago(string $ts, int $now): string {
       <td><?= $this->escape($sat['version'] ?? '—') ?></td>
       <td style="text-align:right"><?= number_format((int)($sat['trap_count'] ?? 0)) ?></td>
       <td><small class="description"><?= $this->escape(substr($sat['created_at'] ?? '', 0, 10)) ?></small></td>
+      <td style="white-space:nowrap">
+        <form method="post"
+              action="<?= $this->href('snmptraps/config/deletesatellite', ['id' => $sat['satellite_id']]) ?>"
+              style="display:inline"
+              onsubmit="return confirm('<?= sprintf(
+                  $this->translate('Remove satellite "%s" from the list? The satellite itself is not affected.'),
+                  addslashes($this->escape($sat['satellite_id']))
+              ) ?>')">
+          <button type="submit" class="link-button"><?= $this->translate('Remove') ?></button>
+        </form>
+      </td>
     </tr>
   <?php endforeach ?>
   </tbody>
@@ -147,20 +159,23 @@ bash snmptraps-satellite-setup.sh</pre>
 <pre style="background:var(--low-sat-blue,#2a3450);padding:.75rem 1rem;border-radius:4px;overflow-x:auto;font-size:.85em"># 1. Create machine user in IcingaWeb2 (central server)
 #    Role: snmptraps/ingest permission required
 
-# 2. Install handler and beacon on satellite
+# 2. Install receiver and beacon on satellite
 mkdir -p /usr/local/lib/snmptraps
-cp snmptrapd-http-handler.py snmptrapd-beacon.py /usr/local/lib/snmptraps/
+cp snmptraps-receiver.py snmptrapd-beacon.py /usr/local/lib/snmptraps/
 chmod +x /usr/local/lib/snmptraps/*.py
 
-# 3. Edit both scripts: set INGEST_URL, ICINGA_USER, ICINGA_PASS, SATELLITE_ID
+# 3. Edit both scripts: set INGEST_URL/BEACON_URL, ICINGA_USER, ICINGA_PASS, SATELLITE_ID
 
-# 4. Install snmptrapd config
-cp snmptrapd-http.conf.example /etc/snmp/snmptrapd.conf
+# 4. Stop snmptrapd if running (receiver takes over port 162)
+systemctl stop snmptrapd 2>/dev/null; systemctl disable snmptrapd 2>/dev/null
 
-# 5. Install beacon timer
-cp snmptrapd-beacon.service snmptrapd-beacon.timer /etc/systemd/system/
+# 5. Install systemd units
+cp snmptraps-receiver.service snmptrapd-beacon.service snmptrapd-beacon.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now snmptrapd snmptrapd-beacon.timer</pre>
+systemctl enable --now snmptraps-receiver snmptrapd-beacon.timer</pre>
+<p class="description" style="margin-top:.25rem">
+  <?= $this->translate('The standalone receiver supports SNMPv1, v2c, and v3 (noAuthNoPriv and authPriv) without requiring snmptrapd or any MIB configuration.') ?>
+</p>
 
 <h4 style="margin-top:1.25rem"><?= $this->translate('Monitoring the satellite from Icinga') ?></h4>
 <pre style="background:var(--low-sat-blue,#2a3450);padding:.75rem 1rem;border-radius:4px;overflow-x:auto;font-size:.85em"># Check satellite heartbeat status (add to Icinga service definition):

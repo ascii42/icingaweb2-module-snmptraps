@@ -1045,6 +1045,7 @@ class DaemonFilterEngine
 
     public function apply(array $trap): ?array
     {
+        $severitySet = false; // first set_severity match wins; subsequent set_severity rules are skipped
         foreach ($this->rules as $rule) {
             $conditions = $rule['conditions'] ?? [];
             if (empty($conditions)) {
@@ -1075,8 +1076,9 @@ class DaemonFilterEngine
                 // Store merge strategy in trap; default is 'resolved' (prefer named OID)
                 $trap['__filter_merge'] = ($param !== null && $param !== '') ? $param : 'resolved';
             }
-            if ($action === 'set_severity' && $param) {
+            if ($action === 'set_severity' && $param && !$severitySet) {
                 $trap['severity'] = $param;
+                $severitySet = true;
             }
             if ($action === 'add_tag' && $param) {
                 $trap['tags'][] = $param;
@@ -1141,9 +1143,9 @@ class DaemonFilterEngine
         switch ($op) {
             case 'eq':         return $actual === $expected;
             case 'ne':         return $actual !== $expected;
-            case 'contains':   return strpos($actual, $expected) !== false;
-            case 'startswith': return strncmp($actual, $expected, strlen($expected)) === 0;
-            case 'endswith':   return substr($actual, -strlen($expected)) === $expected;
+            case 'contains':   return stripos($actual, $expected) !== false;
+            case 'startswith': return strncasecmp($actual, $expected, strlen($expected)) === 0;
+            case 'endswith':   return strcasecmp(substr($actual, -strlen($expected)), $expected) === 0;
             case 'regex':
                 if ($expected === '') {
                     return true;
@@ -1870,6 +1872,50 @@ function test_vb_value(string $op, string $actual, string $expected): bool
     };
 }
 
+/**
+ * Infer a default severity from the trap name using keyword heuristics.
+ * Returns null when no keyword matches (caller falls back to 'info').
+ * OID overrides always take precedence over this — this only fills the gap
+ * when no explicit override is configured.
+ *
+ * SNMPv1 generic trap types are handled by their well-known semantics.
+ * For trap names, keyword matching is case-insensitive and checks substrings.
+ */
+function name_based_severity(string $trapName, ?int $genericTrap = null): ?string
+{
+    // SNMPv1 generic trap type → deterministic mapping
+    if ($genericTrap !== null) {
+        return match ($genericTrap) {
+            0 => 'warning',  // coldStart
+            1 => 'warning',  // warmStart
+            2 => 'warning',  // linkDown
+            3 => 'info',     // linkUp
+            4 => 'warning',  // authenticationFailure
+            5 => 'warning',  // egpNeighborLoss
+            default => null,
+        };
+    }
+
+    if ($trapName === '' || str_starts_with($trapName, '1.3.6')) {
+        // Raw numeric OID - no semantic information available
+        return null;
+    }
+
+    $lower = strtolower($trapName);
+
+    // "Up" / recovery patterns - check before generic warn words to avoid
+    // false positives on e.g. "linkup" matching "up" and also "link" etc.
+    static $okWords   = ['linkup', 'tunup', 'vpnup', 'portup', 'ifup', 'recover', 'restored', 'established', 'connected', 'resume', 'clear'];
+    static $critWords = ['halt', 'emergency', 'crash', 'fatal', 'unreachable', 'offline'];
+    static $warnWords = ['down', 'fail', 'error', 'alarm', 'loss', 'timeout', 'cold', 'warm', 'auth', 'exceed', 'thresh', 'flap', 'degrad', 'mismatch', 'expire', 'drop', 'denied', 'reject', 'warn', 'miss', 'overheat', 'overtemp', 'overflow', 'removed', 'lost'];
+
+    foreach ($okWords   as $w) { if (str_contains($lower, $w)) return 'info';     }
+    foreach ($critWords as $w) { if (str_contains($lower, $w)) return 'critical';  }
+    foreach ($warnWords as $w) { if (str_contains($lower, $w)) return 'warning';   }
+
+    return null;
+}
+
 function evaluate_severity_rules(array $rules, array $varbinds): ?string
 {
     // Build lookup with and without leading dot, by name, and positional
@@ -1957,7 +2003,11 @@ function process_trap(
         $varbinds[] = array_merge($vb, ['oid_name' => ($vbName !== $vb['oid']) ? $vbName : null]);
     }
 
-    $severity = $sevOverride ?? $rawTrap['severity'] ?? 'info';
+    $smartSev = name_based_severity(
+        $trapName ?? $oid,
+        isset($rawTrap['generic_trap']) ? (int)$rawTrap['generic_trap'] : null
+    );
+    $severity = $sevOverride ?? $smartSev ?? 'info';
     if (!empty($sevRules)) {
         $ruleSev = evaluate_severity_rules($sevRules, $varbinds);
         if ($ruleSev !== null) {

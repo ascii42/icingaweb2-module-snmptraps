@@ -5,10 +5,39 @@
   <?= $this->translate('Filter rules are evaluated by the trap daemon before writing to the database. Rules run in priority order (lowest first); the first matching rule decides the action. All conditions within a rule must match (AND logic).') ?>
 </p>
 
+<?php
+  $defCreated = $this->defaultsCreated;
+  $defSkipped = $this->defaultsSkipped;
+  if ($defCreated >= 0):
+?>
+<div class="alert <?= $defCreated > 0 ? 'state-ok' : 'state-warning' ?>"
+     style="padding:.5rem .8rem;margin-bottom:.8rem;border-radius:3px;
+            background:<?= $defCreated > 0 ? '#d4edda' : '#fff3cd' ?>;
+            color:<?= $defCreated > 0 ? '#155724' : '#856404' ?>">
+  <?php if ($defCreated > 0): ?>
+    <?= sprintf($this->translate('%d default rule(s) created'), $defCreated) ?>
+    <?php if ($defSkipped > 0): ?>
+      &mdash; <?= sprintf($this->translate('%d already existed and were skipped'), $defSkipped) ?>
+    <?php endif ?>
+  <?php else: ?>
+    <?= $this->translate('All default rules already exist — nothing was created.') ?>
+  <?php endif ?>
+</div>
+<?php endif ?>
+
 <?php if ($this->canManage): ?>
-<p><a href="<?= $this->href('snmptraps/filter/add') ?>" class="btn-primary">
-  + <?= $this->translate('Add Rule') ?>
-</a></p>
+<p>
+  <a href="<?= $this->href('snmptraps/filter/add') ?>" class="btn-primary">
+    + <?= $this->translate('Add Rule') ?>
+  </a>
+  &nbsp;
+  <form method="post" action="<?= $this->href('snmptraps/filter/loaddefaults') ?>" style="display:inline"
+        onsubmit="return confirm('<?= $this->translate('Load 3 built-in default severity rules (Info/Warning/Critical)? Existing rules with the same name will be skipped.') ?>')">
+    <button type="submit" class="link-button">
+      <?= $this->translate('Load Default Severity Rules') ?>
+    </button>
+  </form>
+</p>
 <?php endif ?>
 
 <?php if (empty($this->rules)): ?>

@@ -1,0 +1,16 @@
+[Unit]
+Description=SNMP Trap Receiver (HTTP forwarder to central server)
+Documentation=https://github.com/ascii42/icingaweb2-module-snmptraps
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/snmptraps/snmptraps-receiver.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

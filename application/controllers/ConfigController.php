@@ -168,6 +168,9 @@ class ConfigController extends Controller
                     'mib_dir'                => trim($post['mib_dir']                ?? '/etc/icingaweb2/modules/snmptraps/mibs'),
                     'resolve_hostnames'      => empty($post['resolve_hostnames'])     ? '0' : '1',
                     'filter_reload_interval' => max(5, (int)($post['filter_reload_interval'] ?? 60)),
+                    'accept_v1'              => empty($post['accept_v1'])             ? '0' : '1',
+                    'accept_v2c'             => empty($post['accept_v2c'])            ? '0' : '1',
+                    'accept_v3'              => empty($post['accept_v3'])             ? '0' : '1',
                     'dedup_enabled'          => empty($post['dedup_enabled'])         ? '0' : '1',
                     'auto_merge_window'      => empty($post['auto_merge_enabled'])
                                                    ? 0
@@ -324,6 +327,26 @@ class ConfigController extends Controller
 
         $this->view->satellites = $satellites;
         $this->view->now        = time();
+    }
+
+    // -------------------------------------------------------------------------
+    // Delete satellite entry
+    // -------------------------------------------------------------------------
+    public function deletesatelliteAction(): void
+    {
+        $this->assertPermission('config/modules');
+        $this->assertHttpMethod('POST');
+        $id = trim($this->params->get('id', ''));
+        if ($id !== '') {
+            try {
+                $pdo = $this->buildPdo(Config::module('snmptraps')->getSection('database'));
+                $pdo->prepare('DELETE FROM snmptrap_satellite WHERE satellite_id = ?')
+                    ->execute([$id]);
+            } catch (\Throwable $e) {
+                // ignore — redirect regardless
+            }
+        }
+        $this->redirectNow(Url::fromPath('snmptraps/config/satellite'));
     }
 
     // -------------------------------------------------------------------------
