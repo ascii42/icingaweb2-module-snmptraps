@@ -250,6 +250,19 @@ if (!empty($this->search)) {
   </form>
   <?php endif ?>
   <?php if ($this->canDelete): ?>
+  <button type="submit" form="trap-list-form"
+          formaction="<?= $this->href('snmptraps/event/merge') ?>"
+          onclick="return confirm('<?= $this->translate('Merge selected traps into the oldest one?') ?>')">
+    <?= $this->translate('Merge selected') ?>
+  </button>
+  <?php endif ?>
+  <?php if ($this->canManageFilters): ?>
+  <button type="submit" form="trap-list-form"
+          formaction="<?= $this->href('snmptraps/filter/createfromselected') ?>">
+    <?= $this->translate('Create Filter from selected') ?>
+  </button>
+  <?php endif ?>
+  <?php if ($this->canDelete): ?>
   <button type="submit" form="trap-list-form" class="btn-remove"
           style="color:#e74c3c;border-color:#e74c3c"
           onclick="return confirm('<?= $this->translate('Delete selected traps?') ?>')">

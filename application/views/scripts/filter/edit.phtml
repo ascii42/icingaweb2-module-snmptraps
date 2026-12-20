@@ -10,22 +10,25 @@
 
 <?php
 $rule = $this->rule;
-$isEdit = $rule !== null;
+$isEdit = $rule !== null && isset($rule['id']);
 $formAction = $isEdit
   ? $this->href('snmptraps/filter/edit', ['id' => $rule['id']])
   : $this->href('snmptraps/filter/add');
 
 $fields = [
-  'host_address'  => $this->translate('Host IP'),
-  'host_name'     => $this->translate('Host Name'),
-  'community'     => $this->translate('Community (SNMPv1/v2c)'),
-  'snmpv3_user'   => $this->translate('SNMPv3 User'),
-  'snmp_version'  => $this->translate('SNMP Version'),
-  'trap_oid'      => $this->translate('Trap OID'),
-  'trap_name'     => $this->translate('Trap Name'),
-  'severity'      => $this->translate('Severity'),
-  'varbind_oid'   => $this->translate('Varbind OID (any)'),
-  'varbind_value' => $this->translate('Varbind Value (any)'),
+  'host_address'    => $this->translate('Host IP'),
+  'host_name'       => $this->translate('Host Name'),
+  'community'       => $this->translate('Community (SNMPv1/v2c)'),
+  'snmpv3_user'     => $this->translate('SNMPv3 User'),
+  'snmp_version'    => $this->translate('SNMP Version'),
+  'trap_oid'        => $this->translate('Trap OID'),
+  'trap_name'       => $this->translate('Trap Name'),
+  'severity'        => $this->translate('Severity'),
+  'varbind_oid'     => $this->translate('Varbind OID (any)'),
+  'varbind_value'   => $this->translate('Varbind Value (any)'),
+  'received_hour'   => $this->translate('Received Hour (0-23)'),
+  'received_weekday' => $this->translate('Received Weekday (0=Sun..6=Sat)'),
+  'received_within'  => $this->translate('Received within N seconds (value = seconds)'),
 ];
 $operators = [
   'eq'         => $this->translate('equals'),
@@ -39,7 +42,7 @@ $operators = [
   'lte'        => '<=',
   'gte'        => '>=',
 ];
-$conditions = $isEdit ? ($rule['conditions'] ?? []) : [['field'=>'','operator'=>'eq','value'=>'']];
+$conditions = ($rule !== null && !empty($rule['conditions'])) ? $rule['conditions'] : [['field'=>'','operator'=>'eq','value'=>'']];
 ?>
 
 <form method="post" action="<?= $formAction ?>" class="icinga-form icinga-controls">
@@ -63,6 +66,7 @@ $conditions = $isEdit ? ($rule['conditions'] ?? []) : [['field'=>'','operator'=>
     <select name="action" id="action-select">
       <?php foreach (['drop'=>$this->translate('Drop (discard trap)'),
                       'accept'=>$this->translate('Accept (skip remaining rules)'),
+                      'merge'=>$this->translate('Merge into existing trap from same host'),
                       'set_severity'=>$this->translate('Set Severity'),
                       'add_tag'=>$this->translate('Add Tag')] as $val => $label): ?>
       <option value="<?= $val ?>" <?= (($rule['action'] ?? 'drop') === $val) ? 'selected' : '' ?>>
@@ -71,11 +75,38 @@ $conditions = $isEdit ? ($rule['conditions'] ?? []) : [['field'=>'','operator'=>
       <?php endforeach ?>
     </select>
   </div>
+  <?php $curActionParam = $rule['action_param'] ?? ''; ?>
+
+  <!-- Generic param: shown for set_severity / add_tag -->
   <div class="control-group" id="action-param-group">
     <div class="control-label-group"><label><?= $this->translate('Action Parameter') ?></label></div>
-    <input type="text" name="action_param"
-           value="<?= $this->escape($rule['action_param'] ?? '') ?>">
+    <input type="text" id="action-param-input" name="action_param"
+           value="<?= $this->escape($curActionParam) ?>">
     <p class="description"><?= $this->translate('Severity for set_severity; tag text for add_tag') ?></p>
+  </div>
+
+  <!-- Merge target: shown when action = merge -->
+  <div class="control-group" id="merge-target-group" style="display:none">
+    <div class="control-label-group"><label><?= $this->translate('Merge Target') ?></label></div>
+    <?php
+      $mergeStrategy = 'resolved';
+      $mergeSpecificOid = '';
+      if (!in_array($curActionParam, ['', 'resolved', 'first'], true)) {
+          $mergeStrategy = '__specific';
+          $mergeSpecificOid = $curActionParam;
+      } elseif ($curActionParam === 'first') {
+          $mergeStrategy = 'first';
+      }
+    ?>
+    <select id="merge-strategy-sel" style="display:block;margin-bottom:.4rem">
+      <option value="resolved"   <?= $mergeStrategy === 'resolved'   ? 'selected' : '' ?>><?= $this->translate('First with resolved OID (default)') ?></option>
+      <option value="first"      <?= $mergeStrategy === 'first'      ? 'selected' : '' ?>><?= $this->translate('First received (oldest)') ?></option>
+      <option value="__specific" <?= $mergeStrategy === '__specific' ? 'selected' : '' ?>><?= $this->translate('Specific OID...') ?></option>
+    </select>
+    <input type="text" id="merge-oid-input" placeholder="1.3.6.1.4.1...."
+           value="<?= $this->escape($mergeSpecificOid) ?>"
+           style="<?= $mergeStrategy === '__specific' ? '' : 'display:none' ?>">
+    <p class="description"><?= $this->translate('Which existing unacknowledged trap from the same host to fold this event into.') ?></p>
   </div>
   <div class="control-group">
     <div class="control-label-group"><label for="cb-enabled"><?= $this->translate('Enabled') ?></label></div>
@@ -93,7 +124,15 @@ $conditions = $isEdit ? ($rule['conditions'] ?? []) : [['field'=>'','operator'=>
   </datalist>
   <?php endif ?>
 
-  <h3><?= $this->translate('Conditions') ?> <small><?= $this->translate('All must match (AND)') ?></small></h3>
+  <?php $matchMode = $rule['match_mode'] ?? 'all'; ?>
+  <h3><?= $this->translate('Conditions') ?>
+    <span style="font-weight:normal;font-size:.85em;margin-left:.6em">
+      <select name="match_mode" style="font-size:1em">
+        <option value="all"  <?= $matchMode === 'all'  ? 'selected' : '' ?>><?= $this->translate('ALL must match (AND)') ?></option>
+        <option value="any"  <?= $matchMode === 'any'  ? 'selected' : '' ?>><?= $this->translate('ANY must match (OR)') ?></option>
+      </select>
+    </span>
+  </h3>
   <div id="conditions-container">
   <?php foreach ($conditions as $i => $cond): ?>
     <div class="condition-row">
@@ -162,10 +201,30 @@ document.addEventListener('click', function(e) {
   }
 });
 
-// Show/hide action_param based on action
+// Sync merge-strategy select + OID input -> action_param hidden value
+function syncMergeParam() {
+  const sel   = document.getElementById('merge-strategy-sel');
+  const oid   = document.getElementById('merge-oid-input');
+  const param = document.getElementById('action-param-input');
+  if (sel.value === '__specific') {
+    oid.style.display = '';
+    param.value = oid.value;
+  } else {
+    oid.style.display = 'none';
+    param.value = sel.value;
+  }
+}
+document.getElementById('merge-strategy-sel').addEventListener('change', syncMergeParam);
+document.getElementById('merge-oid-input').addEventListener('input', syncMergeParam);
+
+// Show/hide action_param vs merge-target group based on action
 document.getElementById('action-select').addEventListener('change', function() {
   const pg = document.getElementById('action-param-group');
-  pg.style.display = ['set_severity','add_tag'].includes(this.value) ? '' : 'none';
+  const mg = document.getElementById('merge-target-group');
+  const isMerge = this.value === 'merge';
+  pg.style.display = ['set_severity', 'add_tag'].includes(this.value) ? '' : 'none';
+  mg.style.display = isMerge ? '' : 'none';
+  if (isMerge) syncMergeParam();
 });
 document.getElementById('action-select').dispatchEvent(new Event('change'));
 

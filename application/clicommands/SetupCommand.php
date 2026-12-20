@@ -38,7 +38,7 @@ class SetupCommand extends Command
         $redisPass     = (string)$this->params->get('password', '');
         $updateDaemon  = $this->params->get('no-daemon-update') === null;
         $redisLogFile  = $this->params->get('log-file', '/var/log/redis/snmptraps-redis.log');
-        // config.ini overrides daemon.conf for spool/redis sections — update config.ini
+        // config.ini overrides daemon.conf for spool/redis sections - update config.ini
         $moduleConfDir = '/etc/icingaweb2/modules/snmptraps';
         $modBase       = dirname(__DIR__, 2);
         $exampleConf   = $modBase . '/daemon/snmptraps-redis.conf.example';
@@ -50,7 +50,7 @@ class SetupCommand extends Command
         }
 
         $this->_line('=', 60);
-        echo "  SNMP Trap Spool — Redis Setup\n";
+        echo "  SNMP Trap Spool - Redis Setup\n";
         $this->_line('=', 60);
         echo "\n";
 
@@ -201,7 +201,7 @@ class SetupCommand extends Command
         $isPg = ($dbType === 'pgsql');
 
         $this->_line('=', 60);
-        echo "  SNMP Traps — Database Migration Check\n";
+        echo "  SNMP Traps - Database Migration Check\n";
         $this->_line('=', 60);
         echo "  DB driver: {$dbType}\n\n";
 
@@ -218,7 +218,7 @@ class SetupCommand extends Command
 
         $pending = 0;
 
-        // ---- pgcrypto extension (PostgreSQL only — needed for fingerprint backfill) ----
+        // ---- pgcrypto extension (PostgreSQL only - needed for fingerprint backfill) ----
         if ($isPg) {
             $hasCrypto = (bool)$pdo->query(
                 "SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto'"
@@ -250,7 +250,7 @@ class SetupCommand extends Command
             $hasPriv = (bool)$pdo->query(
                 "SELECT has_table_privilege('snmptrap_satellite', 'SELECT')"
             )->fetchColumn();
-            $this->_check('Privileges on snmptrap_satellite', $hasPriv, $hasPriv ? 'OK' : 'missing — run: GRANT ALL ON snmptrap_satellite TO <db_user>');
+            $this->_check('Privileges on snmptrap_satellite', $hasPriv, $hasPriv ? 'OK' : 'missing - run: GRANT ALL ON snmptrap_satellite TO <db_user>');
             if (!$hasPriv) {
                 $pending++;
                 if ($apply) {
@@ -368,6 +368,70 @@ class SetupCommand extends Command
                 echo "    Applied: severity extended to debug,info,notice,warning,error,critical,alert,emergency,unknown\n";
             } else {
                 echo "    Would extend severity to: debug,info,notice,warning,error,critical,alert,emergency,unknown\n";
+            }
+        }
+
+        // ---- snmptrap_filter.action: ensure 'merge' is a valid value ----
+        $actionOk = false;
+        if ($isPg) {
+            $row = $pdo->query(
+                "SELECT consrc FROM pg_constraint WHERE conname LIKE '%snmptrap_filter%action%' LIMIT 1"
+            )->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                // Try pg_get_constraintdef path
+                $row2 = $pdo->query(
+                    "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint"
+                    . " WHERE conrelid = 'snmptrap_filter'::regclass AND contype = 'c'"
+                    . " AND pg_get_constraintdef(oid) ILIKE '%action%'"
+                )->fetch(\PDO::FETCH_ASSOC);
+                $actionOk = $row2 && strpos((string)($row2['def'] ?? ''), 'merge') !== false;
+            } else {
+                $actionOk = strpos((string)($row['consrc'] ?? ''), 'merge') !== false;
+            }
+        } else {
+            $col = $pdo->query("SHOW COLUMNS FROM `snmptrap_filter` LIKE 'action'")->fetch(\PDO::FETCH_ASSOC);
+            $actionOk = $col && strpos((string)($col['Type'] ?? ''), 'merge') !== false;
+        }
+        $this->_check("Filter action supports 'merge'", $actionOk, $actionOk ? 'OK' : 'needs update');
+        if (!$actionOk) {
+            $pending++;
+            if ($apply) {
+                if ($isPg) {
+                    try {
+                        $pdo->exec(
+                            "ALTER TABLE snmptrap_filter DROP CONSTRAINT IF EXISTS snmptrap_filter_action_check;"
+                            . "ALTER TABLE snmptrap_filter ADD CONSTRAINT snmptrap_filter_action_check"
+                            . " CHECK (action IN ('drop','accept','set_severity','add_tag','merge'))"
+                        );
+                    } catch (\Throwable $e) {
+                        echo "    Warning: could not update action constraint: " . $e->getMessage() . "\n";
+                    }
+                } else {
+                    $pdo->exec(
+                        "ALTER TABLE `snmptrap_filter` MODIFY COLUMN `action`"
+                        . " ENUM('drop','accept','set_severity','add_tag','merge') NOT NULL DEFAULT 'drop'"
+                    );
+                }
+                echo "    Applied: snmptrap_filter.action extended with 'merge'\n";
+            } else {
+                echo "    Would extend snmptrap_filter.action ENUM to include 'merge'\n";
+            }
+        }
+
+        // ---- Column: snmptrap_filter.match_mode ----
+        $ok = $this->_colExists($pdo, 'snmptrap_filter', 'match_mode', $isPg);
+        $this->_check('Column snmptrap_filter.match_mode', $ok, $ok ? 'exists' : 'missing');
+        if (!$ok) {
+            $pending++;
+            if ($apply) {
+                if ($isPg) {
+                    $pdo->exec("ALTER TABLE snmptrap_filter ADD COLUMN IF NOT EXISTS match_mode VARCHAR(3) NOT NULL DEFAULT 'all'");
+                } else {
+                    $pdo->exec("ALTER TABLE `snmptrap_filter` ADD COLUMN `match_mode` VARCHAR(3) NOT NULL DEFAULT 'all'");
+                }
+                echo "    Applied: snmptrap_filter.match_mode\n";
+            } else {
+                echo "    Would add: snmptrap_filter.match_mode (VARCHAR(3) DEFAULT 'all')\n";
             }
         }
 

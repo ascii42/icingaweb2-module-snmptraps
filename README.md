@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-blue.svg)](https://www.php.net/)
 [![Monitoring](https://img.shields.io/badge/Monitoring-Icinga%2FNagios-blue.svg)](https://icinga.com/)
-[![Version](https://img.shields.io/badge/version-0.7.0-orange.svg)](module.info)
+[![Version](https://img.shields.io/badge/version-0.8.0-orange.svg)](module.info)
 
 An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Includes a built-in PHP daemon — no dependency on `snmptrapd`. Traps are received, optionally filtered and enriched via MIB data, stored in MySQL/PostgreSQL, and exposed through a full web UI with acknowledgement workflow, role-based access control, and native Icinga check integration.
 
@@ -11,14 +11,18 @@ An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Include
 
 - **Built-in SNMP trap daemon** — PHP daemon with SNMPv1, SNMPv2c, and SNMPv3 support; binds UDP 162, drops privileges after bind, parallel write workers
 - **Deduplication** — repeated traps from the same host+OID are merged; event count and first/last timestamps tracked and shown in the UI
+- **Auto-merge** — optionally merge traps from the same host received within a configurable time window (seconds); prefers the entry with a resolved OID name
 - **MIB management** — upload standard ASN.1 MIB files via the web UI; OID names are resolved automatically at receive time
 - **OID overrides** — customise display name, severity mapping, and message template per OID; value-based severity rules supported
-- **Pre-write filter rules** — drop, accept, or tag traps *before* they reach the database; rules have priority, AND conditions, and multiple operators
+- **Pre-write filter rules** — drop, accept, merge, or tag traps *before* they reach the database; rules have priority, AND/OR condition matching, and multiple operators including time window conditions
+- **Filter actions**: `drop` | `accept` | `set_severity` | `add_tag` | `merge` (fold into an existing unacknowledged trap from the same host)
+- **Create filter from trap** — one-click button on any event to pre-populate a new filter rule with that trap's data; also available as a bulk action to create an OR-match rule from multiple selected traps
 - **Redis spool** — optional Redis-backed ingest queue for high-throughput environments; `icingacli snmptraps setup redis` for guided setup
 - **Satellite forwarders** — receive traps forwarded via HTTP ingest from remote snmptrapd instances; source IPs are preserved; heartbeat beacon monitoring via `icingacli snmptraps check satellite`
-- **Acknowledgement workflow** — acknowledge individual traps or bulk-acknowledge filtered views with a single click
+- **Acknowledgement workflow** — acknowledge individual traps or bulk-acknowledge filtered views with a single click; manually merge selected traps into one
 - **Monitoring rules** — define host-pattern-based rules exposed as Icinga checks; alert on unacknowledged traps by severity within a configurable lookback window
 - **Per-host Icinga check** — `icingacli snmptraps check host` — check any host directly without a monitoring rule; supports `--last-trap-only` and `--reset-on-ok` for auto-recovery
+- **IcingaWeb2 Health panel** — daemon and database status (and Redis if configured) shown in the IcingaWeb2 Health overview; dedicated health page at `snmptraps/health`
 - **Role-based access control** — granular permissions (view / acknowledge / delete / manage filters / manage MIBs / configure) and row-level restrictions (host, severity, community)
 - **Housekeeping** — configurable trap retention, acknowledged-trap retention, and auto-acknowledgement; scheduleable via cron or run from the web UI
 - **Schema migration helper** — `icingacli snmptraps setup db` applies outstanding migrations automatically on both MySQL and PostgreSQL
@@ -122,6 +126,7 @@ worker_threads        = 4           ; Parallel DB write workers
 filter_reload_interval= 60          ; Seconds between filter rule reloads
 resolve_hostnames     = 0           ; Reverse-resolve source IPs (adds latency)
 dedup_enabled         = 1           ; Merge repeated traps from same host+OID (0 to disable)
+auto_merge_window     = 0           ; Merge traps from same host received within N seconds (0 to disable)
 
 [database]
 type     = mysql                    ; mysql | pgsql
@@ -132,8 +137,9 @@ username = icingaweb2
 password = secret
 
 [spool]
-type     = file                     ; file | redis
+type     = file                     ; file | redis | none
 dir      = /var/spool/icingatrap
+fallback = none                     ; file: fall back to file spool when Redis is unreachable
 
 [redis]                             ; used when spool.type = redis
 host     = 127.0.0.1
@@ -195,7 +201,7 @@ Limitation: traps will show the satellite's IP as source, not the original devic
 ```bash
 # On the satellite (run as root):
 curl -fsSL -u USER:PASS -H "Accept: application/json" \
-  "https://CENTRAL/snmptraps/download/daemon-file?file=snmptraps-satellite-setup.sh" \
+  "https://monitoring.example.com/icingaweb2/snmptraps/download/daemon-file?file=snmptraps-satellite-setup.sh" \
   -o snmptraps-satellite-setup.sh
 bash snmptraps-satellite-setup.sh
 ```
@@ -264,7 +270,7 @@ apply Service "SNMP Trap Monitor" {
 Check all traps from a specific IP or hostname directly:
 
 ```bash
-icingacli snmptraps check host --host 192.168.1.1
+icingacli snmptraps check host --host 10.0.1.100
 icingacli snmptraps check host --host fw01.example.com --hours 4 --severity warning
 icingacli snmptraps check host --host fw01.example.com --include-acked
 ```
@@ -329,20 +335,55 @@ Rules are evaluated by the daemon **before** writing to the database, in ascendi
 
 Each rule has:
 - **Priority** — lower number = evaluated first
-- **Action**: `drop` | `accept` | `set_severity` | `add_tag`
-- **Conditions** (all must match / AND): field + operator + value
+- **Match mode** — `ALL must match (AND)` or `ANY must match (OR)`
+- **Action**: `drop` | `accept` | `set_severity` | `add_tag` | `merge`
+- **Conditions**: field + operator + value
+
+### Actions
+
+| Action | Description |
+|--------|-------------|
+| `drop` | Discard the trap — it is not written to the database |
+| `accept` | Accept the trap and stop evaluating further rules |
+| `set_severity` | Override the trap's severity (action parameter: severity name, e.g. `warning`) |
+| `add_tag` | Attach a text tag to the trap (action parameter: tag text) |
+| `merge` | Fold the incoming trap into an existing unacknowledged trap from the same host |
+
+The `merge` action requires a **Merge Target** strategy:
+
+| Strategy | Description |
+|----------|-------------|
+| First with resolved OID (default) | Find the most recent unacknowledged trap from the same host that has a symbolic OID name |
+| First received (oldest) | Merge into the oldest unacknowledged trap from the same host |
+| Specific OID | Merge only into a trap matching an exact OID (e.g. `1.3.6.1.4.1.12356.101.6.0.1004`) |
+
+**Example — merge FortiGate diagnostic test traps into their trigger trap:**
+
+A `diag snmp trap send` command on a FortiGate produces a raw OID (`1.3.6.1.4.1.12356.101.1.441.0.999`) paired with a named `fgTrapTest` notification. Configure a merge rule with:
+- Condition: `Trap OID` equals `1.3.6.1.4.1.12356.101.1.441.0.999`
+- Action: `Merge` / Strategy: `First with resolved OID`
+
+This folds the anonymous OID event into the named `fgTrapTest` entry and increments its event count.
+
+### Condition fields
 
 | Field | Description |
 |-------|-------------|
-| `host_address` | Source IP address |
-| `host_name` | Resolved hostname |
+| `host_address` | Source IP address (e.g. `10.0.1.100`) |
+| `host_name` | Resolved hostname (e.g. `fw01.example.com`) |
 | `community` | SNMPv1/v2c community string |
+| `snmpv3_user` | SNMPv3 username |
 | `snmp_version` | `1`, `2`, or `3` |
-| `trap_oid` | Trap OID (dotted decimal) |
-| `trap_name` | Resolved trap name |
-| `severity` | Assigned severity |
-| `varbind_oid` | Any varbind OID |
-| `varbind_value` | Any varbind value |
+| `trap_oid` | Trap OID in dotted decimal (e.g. `1.3.6.1.4.1.12356.101.6.0.1004`) |
+| `trap_name` | Resolved symbolic trap name (e.g. `fgTrapVpnTunDown`) |
+| `severity` | Assigned severity (e.g. `warning`) |
+| `varbind_oid` | Any varbind OID present in the trap |
+| `varbind_value` | Any varbind value present in the trap |
+| `received_hour` | Hour of receipt in UTC (0-23) — useful for time-of-day rules |
+| `received_weekday` | Day of week (0=Sunday ... 6=Saturday) |
+| `received_within` | Match only if another unacknowledged trap from the same host was received within the last N seconds — use this for time-window merge rules |
+
+### Operators
 
 | Operator | Description |
 |----------|-------------|
@@ -350,6 +391,36 @@ Each rule has:
 | `contains` / `startswith` / `endswith` | Substring match |
 | `regex` | Regular expression |
 | `lt` / `gt` / `lte` / `gte` | Numeric comparison |
+
+### Example rules
+
+**Drop test community traps:**
+- Priority: 1, Action: `drop`
+- Condition: `Community (SNMPv1/v2c)` equals `test`
+
+**Tag critical VPN traps for the NOC:**
+- Priority: 10, Action: `add_tag`, Parameter: `noc-alert`
+- Condition: `Trap Name` contains `VpnTun`
+
+**Auto-merge link-state traps from core switches (within 30 s):**
+- Priority: 20, Action: `merge`, Strategy: First with resolved OID
+- Condition: `Host IP` startswith `10.0.0.`
+- Condition: `received_within` lte `30`
+
+**Block overnight noise (00:00-05:00 UTC) from monitoring subnet:**
+- Priority: 50, Action: `drop`, Match: ALL
+- Condition: `Host IP` startswith `10.99.`
+- Condition: `received_hour` lte `4`
+
+## IcingaWeb2 Health Panel
+
+The module registers a health hook that appears in the IcingaWeb2 Health overview alongside icingadb and other modules. It checks:
+
+- **Daemon** — whether `snmptraps-daemon` is active (via systemd or pgrep)
+- **Database** — whether the configured database is reachable
+- **Redis** — only checked when spool type is `redis`; reported as WARNING (not CRITICAL) when a file fallback is configured
+
+Clicking the entry opens the dedicated health page at `snmptraps/health` which shows daemon uptime, PID, trap counts, and Redis queue length.
 
 ## Permissions
 
@@ -379,10 +450,12 @@ icingaweb2-module-snmptraps/
 │   │   └── HousekeepingCommand.php  # housekeeping run
 │   ├── controllers/
 │   │   ├── IndexController.php      # dashboard
-│   │   ├── EventController.php      # trap list / detail / ack / delete
-│   │   ├── FilterController.php     # filter rule management
+│   │   ├── EventController.php      # trap list / detail / ack / delete / merge
+│   │   ├── FilterController.php     # filter rule management + create-from-trap/selection
+│   │   ├── HealthController.php     # health page (daemon / DB / Redis status)
 │   │   ├── MibController.php        # MIB upload and OID overrides
 │   │   ├── MonitorController.php    # monitoring rule management
+│   │   ├── StatsController.php      # statistics and charts
 │   │   ├── AclController.php        # ACL (role/restriction) reference
 │   │   ├── ConfigController.php     # module settings + satellite status
 │   │   └── DownloadController.php   # serve daemon files for satellite setup
@@ -390,8 +463,10 @@ icingaweb2-module-snmptraps/
 │       ├── index/index.phtml        # dashboard
 │       ├── event/{index,show}.phtml # trap list and detail
 │       ├── filter/{index,edit}.phtml
+│       ├── health/index.phtml       # health page
 │       ├── mib/{index,upload,override,convert,edit,import}.phtml
 │       ├── monitor/{index,edit}.phtml
+│       ├── stats/index.phtml        # statistics charts
 │       ├── acl/index.phtml
 │       └── config/{index,daemon,database,housekeeping,satellite}.phtml
 ├── daemon/
@@ -407,7 +482,8 @@ icingaweb2-module-snmptraps/
 │   ├── snmptrapd-beacon.timer            # systemd timer (runs beacon every 5min)
 │   └── snmptraps-satellite-setup.sh      # interactive satellite installer
 ├── library/Snmptraps/
-│   └── Backend/TrapBackend.php      # data access layer
+│   ├── Backend/TrapBackend.php      # data access layer
+│   └── ProvidedHook/Health.php      # IcingaWeb2 health hook
 ├── schema/
 │   ├── mysql.sql                    # schema + upgrade migrations
 │   └── pgsql.sql                    # schema + upgrade migrations
@@ -415,7 +491,7 @@ icingaweb2-module-snmptraps/
 │   ├── css/module.less
 │   └── js/chart.umd.min.js          # bundled Chart.js for trap histogram
 ├── configuration.php                # routes, nav, permissions
-├── run.php                          # autoloader
+├── run.php                          # autoloader + hook registration
 └── module.info
 ```
 
@@ -426,7 +502,7 @@ icingaweb2-module-snmptraps/
 | `snmptrap` | One row per received trap; `event_count` / `last_seen_at` for dedup |
 | `snmptrap_varbind` | Variable bindings (OID/value pairs) for each trap |
 | `snmptrap_oid_override` | Per-OID display name, severity mapping, message template, and value-based severity rules |
-| `snmptrap_filter` | Pre-write filter rules |
+| `snmptrap_filter` | Pre-write filter rules (priority, AND/OR mode, action, conditions as JSON) |
 | `snmptrap_mib` | Registry of uploaded MIB files |
 | `snmptrap_oid_map` | Parsed OID-to-name mapping from MIB files |
 | `snmptrap_monitor` | Monitoring rules (host patterns, severity threshold, lookback window) |
@@ -444,7 +520,7 @@ icingaweb2-module-snmptraps/
 ## Troubleshooting
 
 **Daemon not receiving traps:**
-- Verify UDP 162 is reachable: `nc -zu <monitoring-host> 162`
+- Verify UDP 162 is reachable: `nc -zu 10.0.1.100 162`
 - Check the daemon log: `journalctl -u snmptraps-daemon -f`
 - Confirm the daemon is bound: `ss -ulnp | grep 162`
 - If running rootless, grant `CAP_NET_BIND_SERVICE`: `setcap cap_net_bind_service=+ep /usr/bin/php`
@@ -478,6 +554,11 @@ icingaweb2-module-snmptraps/
 - Check beacon script output: `journalctl -u snmptrapd-beacon`
 - Confirm `INGEST_URL`, `ICINGA_USER`, `ICINGA_PASS`, and `SATELLITE_ID` are set correctly in the Python scripts
 - The HTTP ingest endpoint requires the `Accept: application/json` header to bypass the IcingaWeb2 session redirect
+
+**Auto-merge not working as expected:**
+- Auto-merge matches by `host_address` + time window only; severity is intentionally ignored
+- The window is compared against `COALESCE(last_seen_at, received_at)` so dedup-bumped traps stay eligible
+- Enable `DEBUG` log level in the daemon config to trace merge decisions
 
 ## Author
 

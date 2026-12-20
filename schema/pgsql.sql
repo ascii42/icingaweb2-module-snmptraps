@@ -75,8 +75,9 @@ CREATE TABLE IF NOT EXISTS snmptrap_filter (
     priority        INTEGER     NOT NULL DEFAULT 100,
     enabled         SMALLINT    NOT NULL DEFAULT 1,
     action          VARCHAR(20) NOT NULL DEFAULT 'drop'
-                    CHECK (action IN ('drop','accept','set_severity','add_tag')),
+                    CHECK (action IN ('drop','accept','set_severity','add_tag','merge')),
     action_param    VARCHAR(255),
+    match_mode      VARCHAR(3)  NOT NULL DEFAULT 'all',
     conditions      JSONB       NOT NULL,
     created_at      TIMESTAMP   NOT NULL,
     created_by      VARCHAR(255),

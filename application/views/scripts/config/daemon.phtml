@@ -79,6 +79,31 @@
     <label for="cb-dedup"><?= $this->translate('Merge repeated traps (same host + OID) into one record and increment a counter') ?></label>
     <p class="description"><?= $this->translate('When enabled, identical unacknowledged traps are consolidated rather than inserted as separate rows. Disable if you need every occurrence as an individual event.') ?></p>
   </div>
+  <?php $autoMergeWindow = (int)$this->config->get('daemon','auto_merge_window',0); ?>
+  <div class="control-group">
+    <div class="control-label-group"><label for="cb-automerge"><?= $this->translate('Auto-Merge') ?></label></div>
+    <input type="checkbox" id="cb-automerge" name="auto_merge_enabled" value="1" class="sr-only"
+           <?= $autoMergeWindow > 0 ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-automerge" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-automerge"><?= $this->translate('Fold traps from the same host+severity within a time window into one record') ?></label>
+    <p class="description"><?= $this->translate('Useful for devices that emit multiple different OIDs for one event (e.g. FortiGate diag traps). Can also be triggered per-rule using the "merge" filter action.') ?></p>
+  </div>
+  <div class="control-group" id="automerge-window-cfg">
+    <div class="control-label-group"><label><?= $this->translate('Auto-Merge Window') ?></label></div>
+    <input type="number" name="auto_merge_window" min="1" max="300" style="width:100px"
+           value="<?= $autoMergeWindow > 0 ? $autoMergeWindow : 5 ?>">
+    <span><?= $this->translate('seconds') ?></span>
+    <p class="description"><?= $this->translate('Traps from the same host+severity arriving within this many seconds are merged.') ?></p>
+  </div>
+  <script>
+  (function () {
+    var cb  = document.getElementById('cb-automerge');
+    var cfg = document.getElementById('automerge-window-cfg');
+    function update() { cfg.style.display = cb.checked ? '' : 'none'; }
+    cb.addEventListener('change', update);
+    update();
+  }());
+  </script>
   <div class="control-group">
     <div class="control-label-group"><label><?= $this->translate('MIB Directory') ?></label></div>
     <input type="text" name="mib_dir"

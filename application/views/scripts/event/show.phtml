@@ -98,5 +98,12 @@
     <button type="submit" class="btn-remove"><?= $this->translate('Delete') ?></button>
   </form>
   <?php endif ?>
+
+  <?php if ($this->canManageFilters): ?>
+  <a href="<?= $this->href('snmptraps/filter/add', ['from_trap' => $this->trap['id']]) ?>"
+     class="btn-primary" style="text-decoration:none;padding:4px 10px">
+    <?= $this->translate('Create Filter') ?>
+  </a>
+  <?php endif ?>
 </div>
 </div>

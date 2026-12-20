@@ -1,0 +1,166 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+
+<?php
+$daemon = $this->daemonStatus;
+$db     = $this->dbStatus;
+$redis  = $this->redisStatus;
+$redisIssue = $this->redisConfigured && !$redis['ok'];
+$overallOk  = $daemon['running'] && $db['ok'] && !($redisIssue && !$this->redisFallback);
+$overallWarn = $redisIssue && $this->redisFallback;
+
+function fmtUptime(int $secs): string {
+    if ($secs < 60)   return $secs . 's';
+    if ($secs < 3600) return floor($secs / 60) . 'm ' . ($secs % 60) . 's';
+    $h = floor($secs / 3600);
+    $m = floor(($secs % 3600) / 60);
+    return $h . 'h ' . $m . 'm';
+}
+?>
+
+<div class="snmptrap-health-banner <?= $overallOk ? ($overallWarn ? 'state-warning' : 'state-ok') : 'state-critical' ?>">
+  <?php if ($overallOk && !$overallWarn): ?>
+    <?= $this->translate('SNMP Traps daemon is up and running') ?>
+    <?php if ($daemon['uptime'] !== null): ?>
+      &mdash; <?= $this->translate('uptime') ?> <?= fmtUptime((int)$daemon['uptime']) ?>
+    <?php endif ?>
+  <?php elseif ($overallWarn): ?>
+    <?= $this->translate('Redis spool is unreachable - file fallback is active') ?>
+  <?php else: ?>
+    <?= $this->translate('One or more components are not healthy') ?>
+  <?php endif ?>
+</div>
+
+<div class="snmptrap-health-grid">
+
+  <!-- Daemon -->
+  <div class="health-card <?= $daemon['running'] ? 'state-ok' : 'state-critical' ?>">
+    <h3><?= $this->translate('Daemon') ?></h3>
+    <div class="health-kv-row">
+      <div class="health-kv">
+        <span class="val"><?= $daemon['running'] ? $this->translate('running') : $this->translate('stopped') ?></span>
+        <span class="key"><?= $this->translate('Status') ?></span>
+      </div>
+      <?php if ($daemon['pid']): ?>
+      <div class="health-kv">
+        <span class="val"><?= (int)$daemon['pid'] ?></span>
+        <span class="key">PID</span>
+      </div>
+      <?php endif ?>
+      <?php if ($daemon['uptime'] !== null): ?>
+      <div class="health-kv">
+        <span class="val"><?= fmtUptime((int)$daemon['uptime']) ?></span>
+        <span class="key"><?= $this->translate('Uptime') ?></span>
+      </div>
+      <?php endif ?>
+      <div class="health-kv">
+        <span class="val"><?= $this->escape($daemon['method']) ?></span>
+        <span class="key"><?= $this->translate('Detection') ?></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Database -->
+  <div class="health-card <?= $db['ok'] ? 'state-ok' : 'state-critical' ?>">
+    <h3><?= $this->translate('Database') ?></h3>
+    <?php if ($db['ok']): ?>
+    <div class="health-kv-row">
+      <div class="health-kv">
+        <span class="val"><?= number_format((int)$db['total']) ?></span>
+        <span class="key"><?= $this->translate('Total Traps') ?></span>
+      </div>
+      <div class="health-kv">
+        <span class="val"><?= number_format((int)$db['unacked']) ?></span>
+        <span class="key"><?= $this->translate('Unacknowledged') ?></span>
+      </div>
+      <div class="health-kv">
+        <span class="val"><?= number_format((int)$db['deduped']) ?></span>
+        <span class="key"><?= $this->translate('Deduplicated') ?></span>
+      </div>
+    </div>
+    <?php else: ?>
+    <p class="health-error"><?= $this->escape($db['error']) ?></p>
+    <?php endif ?>
+  </div>
+
+  <?php if ($this->redisConfigured): ?>
+  <!-- Redis -->
+  <?php $redisCardState = $redis['ok'] ? 'state-ok' : ($this->redisFallback ? 'state-warning' : 'state-critical') ?>
+  <div class="health-card <?= $redisCardState ?>">
+    <h3>Redis</h3>
+    <?php if ($redis['ok']): ?>
+    <div class="health-kv-row">
+      <div class="health-kv">
+        <span class="val"><?= $this->translate('connected') ?></span>
+        <span class="key"><?= $this->translate('Status') ?></span>
+      </div>
+      <div class="health-kv">
+        <span class="val"><?= $this->escape($redis['host']) . ':' . (int)$redis['port'] ?></span>
+        <span class="key"><?= $this->translate('Endpoint') ?></span>
+      </div>
+      <div class="health-kv">
+        <span class="val"><?= (int)$redis['queue'] ?></span>
+        <span class="key"><?= $this->translate('Queue Length') ?></span>
+      </div>
+    </div>
+    <?php else: ?>
+    <p class="health-error"><?= $this->escape($redis['error'] ?? 'unreachable') ?></p>
+    <p class="health-endpoint"><?= $this->escape($redis['host']) ?>:<?= (int)$redis['port'] ?></p>
+    <?php if ($this->redisFallback): ?>
+    <p class="health-fallback"><?= $this->translate('File fallback active') ?></p>
+    <?php endif ?>
+    <?php endif ?>
+  </div>
+  <?php elseif ($this->spoolType === 'file'): ?>
+  <div class="health-card state-ok">
+    <h3><?= $this->translate('Spool') ?></h3>
+    <div class="health-kv-row">
+      <div class="health-kv">
+        <span class="val"><?= $this->translate('file') ?></span>
+        <span class="key"><?= $this->translate('Type') ?></span>
+      </div>
+    </div>
+  </div>
+  <?php endif ?>
+
+</div>
+
+<style>
+.snmptrap-health-banner {
+  text-align: center;
+  padding: .7rem 1rem;
+  border-radius: 4px;
+  font-weight: 600;
+  margin-bottom: 1.2rem;
+}
+.snmptrap-health-banner.state-ok       { background: rgba(0,160,80,.15);  color: #00a050; border: 1px solid rgba(0,160,80,.3); }
+.snmptrap-health-banner.state-warning  { background: rgba(200,140,0,.13); color: #a07000; border: 1px solid rgba(200,140,0,.3); }
+.snmptrap-health-banner.state-critical { background: rgba(200,30,30,.12); color: #c01e1e; border: 1px solid rgba(200,30,30,.3); }
+
+.snmptrap-health-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: .5rem;
+}
+.health-card {
+  flex: 1 1 220px;
+  border-radius: 4px;
+  padding: .9rem 1.1rem 1rem;
+  border: 1px solid #ccc;
+}
+.health-card h3 { margin: 0 0 .6rem; font-size: 1em; font-weight: 600; }
+.health-card.state-ok       { border-color: rgba(0,160,80,.4);    background: rgba(0,160,80,.06); }
+.health-card.state-warning  { border-color: rgba(200,140,0,.4);   background: rgba(200,140,0,.06); }
+.health-card.state-critical { border-color: rgba(200,30,30,.4);   background: rgba(200,30,30,.06); }
+.health-kv-row { display: flex; flex-wrap: wrap; gap: .6rem 1.4rem; }
+.health-kv { display: flex; flex-direction: column; }
+.health-kv .val { font-size: 1.3em; font-weight: 700; line-height: 1.1; }
+.health-kv .key { font-size: .78em; color: #888; margin-top: .15rem; }
+.health-error    { color: #c01e1e; font-size: .9em; margin: .3rem 0 0; word-break: break-all; }
+.health-endpoint { font-size: .85em; color: #888; margin: .2rem 0 0; }
+.health-fallback { font-size: .82em; color: #a07000; margin: .2rem 0 0; font-style: italic; }
+</style>
+
+</div>

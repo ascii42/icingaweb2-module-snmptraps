@@ -169,6 +169,9 @@ class ConfigController extends Controller
                     'resolve_hostnames'      => empty($post['resolve_hostnames'])     ? '0' : '1',
                     'filter_reload_interval' => max(5, (int)($post['filter_reload_interval'] ?? 60)),
                     'dedup_enabled'          => empty($post['dedup_enabled'])         ? '0' : '1',
+                    'auto_merge_window'      => empty($post['auto_merge_enabled'])
+                                                   ? 0
+                                                   : max(1, (int)($post['auto_merge_window'] ?? 5)),
                 ]);
                 $cfg->setSection('snmpv3', [
                     'accept_any' => empty($post['v3_accept_any']) ? '0' : '1',

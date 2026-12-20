@@ -40,9 +40,97 @@ class FilterController extends Controller
     {
         $this->assertPermission('snmptraps/manage-filters');
         $this->view->title   = $this->translate('Add Filter Rule');
-        $this->view->rule    = null;
         $this->view->error   = null;
         $this->view->v3users = $this->loadV3Usernames();
+
+        // Pre-populate conditions when creating a filter from an existing trap
+        $fromTrapId = (int) $this->params->get('from_trap', 0);
+        if ($fromTrapId > 0 && !$this->getRequest()->isPost()) {
+            $trap = $this->backend->fetchTrap($fromTrapId);
+            if ($trap !== null) {
+                $conditions = [
+                    ['field' => 'trap_oid',    'operator' => 'eq', 'value' => $trap['trap_oid']],
+                    ['field' => 'host_address', 'operator' => 'eq', 'value' => $trap['host_address']],
+                ];
+                $trapName = !empty($trap['trap_name']) ? $trap['trap_name'] : $trap['trap_oid'];
+                $this->view->rule = [
+                    'name'       => $trapName,
+                    'description' => sprintf($this->translate('Auto-created from trap #%d'), $fromTrapId),
+                    'priority'   => 100,
+                    'enabled'    => 1,
+                    'action'     => 'drop',
+                    'action_param' => null,
+                    'conditions' => $conditions,
+                ];
+            } else {
+                $this->view->rule = null;
+            }
+        } else {
+            $this->view->rule = null;
+        }
+
+        $this->_handleRuleForm();
+        $this->render('edit');
+    }
+
+    // -------------------------------------------------------------------------
+    // Pre-populate filter form from multiple selected trap IDs (OR match)
+    // -------------------------------------------------------------------------
+    public function createfromselectedAction(): void
+    {
+        $this->assertPermission('snmptraps/manage-filters');
+
+        $raw = $this->getRequest()->getPost('ids');
+        if (is_array($raw)) {
+            $ids = array_values(array_filter(array_map('intval', $raw)));
+        } else {
+            $ids = array_values(array_filter(array_map('intval', explode(',', (string)$raw))));
+        }
+
+        $conditions = [];
+        $seen = [];
+        foreach ($ids as $trapId) {
+            $trap = $this->backend->fetchTrap($trapId);
+            if ($trap === null) continue;
+            if (isset($seen[$trap['trap_oid']])) continue;
+            $seen[$trap['trap_oid']] = true;
+            $conditions[] = ['field' => 'trap_oid', 'operator' => 'eq', 'value' => $trap['trap_oid']];
+        }
+        if (empty($conditions)) {
+            $this->redirectNow(Url::fromPath('snmptraps/filter/add'));
+            return;
+        }
+
+        // For a single unique OID fall back to single-trap flow with host pre-fill
+        if (count($conditions) === 1 && !empty($ids)) {
+            $trap = $this->backend->fetchTrap($ids[0]);
+            if ($trap !== null) {
+                $conditions[] = ['field' => 'host_address', 'operator' => 'eq', 'value' => $trap['host_address']];
+            }
+        }
+
+        $matchMode = count($conditions) > 2 || (count($conditions) >= 2 && count(array_unique(array_column($conditions, 'field'))) === 1)
+            ? 'any' : 'all';
+
+        // All trap_oid conditions → OR; mixed host+oid → AND
+        $allOid = count(array_filter($conditions, fn($c) => $c['field'] === 'trap_oid')) === count($conditions);
+        if ($allOid && count($conditions) > 1) {
+            $matchMode = 'any';
+        }
+
+        $this->view->title   = $this->translate('Add Filter Rule');
+        $this->view->error   = null;
+        $this->view->v3users = $this->loadV3Usernames();
+        $this->view->rule    = [
+            'name'        => sprintf($this->translate('Filter for %d trap(s)'), count($ids)),
+            'description' => sprintf($this->translate('Auto-created from trap IDs: %s'), implode(', ', $ids)),
+            'priority'    => 100,
+            'enabled'     => 1,
+            'action'      => 'drop',
+            'action_param'=> null,
+            'match_mode'  => $matchMode,
+            'conditions'  => $conditions,
+        ];
         $this->_handleRuleForm();
         $this->render('edit');
     }
@@ -137,6 +225,9 @@ class FilterController extends Controller
             return;
         }
 
+        $matchMode = in_array($post['match_mode'] ?? 'all', ['all', 'any'], true)
+            ? ($post['match_mode'] ?? 'all') : 'all';
+
         $data = [
             'name'         => trim($post['name'] ?? ''),
             'description'  => trim($post['description'] ?? ''),
@@ -144,6 +235,7 @@ class FilterController extends Controller
             'enabled'      => isset($post['enabled']) ? 1 : 0,
             'action'       => $post['action'] ?? 'drop',
             'action_param' => trim($post['action_param'] ?? '') ?: null,
+            'match_mode'   => $matchMode,
             'conditions'   => json_encode($conditions, JSON_UNESCAPED_UNICODE),
             'created_by'   => $this->Auth()->getUser()->getUsername(),
             'updated_by'   => $this->Auth()->getUser()->getUsername(),

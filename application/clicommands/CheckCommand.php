@@ -13,9 +13,20 @@ use Icinga\Cli\Command;
  *   icingacli snmptraps check rule --name "Firewall Cluster"
  *   icingacli snmptraps check host --host 10.0.0.1
  *   icingacli snmptraps check satellite --satellite sat-01
+ *   icingacli snmptraps check redis
+ *
+ * Passive submission (all check commands):
+ *   --passive           Submit result to Icinga2 API AND output to stdout
+ *   --passive-only      Submit result to Icinga2 API only; exit 0 (use from cron)
+ *   --passive-host      Icinga2 host object name (required for passive)
+ *   --passive-service   Icinga2 service object name (required for service check)
  */
 class CheckCommand extends Command
 {
+    private int    $_passiveExitCode = 0;
+    private bool   $_passive         = false;
+    private bool   $_passiveOnly     = false;
+
     /**
      * Check a monitor rule and output an Icinga-compatible result.
      *
@@ -29,9 +40,14 @@ class CheckCommand extends Command
      *   --id             ID     Monitor rule ID from snmptrap_monitor table
      *   --name           NAME   Monitor rule name (alternative to --id)
      *   --include-acked         Include acknowledged traps (overrides rule's only_unacked setting)
+     *   --passive               Also submit result to Icinga2 API (hybrid active+passive)
+     *   --passive-only          Submit to Icinga2 API only; exit 0 (pure passive / cron use)
+     *   --passive-host   HOST   Icinga2 host object name
+     *   --passive-service SVC   Icinga2 service object name
      */
     public function ruleAction(): void
     {
+        $this->_initPassive();
         $pdo = $this->_buildPdo();
 
         $id           = $this->params->get('id');
@@ -46,17 +62,17 @@ class CheckCommand extends Command
             $stmt->execute([$ruleName]);
         } else {
             echo "[UNKNOWN] Specify --id or --name\n";
-            exit(3);
+            $this->_doExit(3);
         }
 
         $rule = $stmt->fetch();
         if (!$rule) {
             echo "[UNKNOWN] Monitor rule not found\n";
-            exit(3);
+            $this->_doExit(3);
         }
         if (!$rule['enabled']) {
             echo "[UNKNOWN] Monitor rule is disabled\n";
-            exit(3);
+            $this->_doExit(3);
         }
 
         $patterns      = is_string($rule['host_patterns'])
@@ -74,7 +90,7 @@ class CheckCommand extends Command
 
         if (empty($patterns)) {
             echo "[UNKNOWN] No host patterns defined in rule\n";
-            exit(3);
+            $this->_doExit(3);
         }
 
         $severityOrder = [
@@ -153,22 +169,22 @@ class CheckCommand extends Command
 
         if ($critCount > 0) {
             echo "[CRITICAL] \"{$label}\": {$critCount} critical trap(s) ({$window}) | {$perfdata}\n";
-            exit(2);
+            $this->_doExit(2);
         }
         if ($warnCount > 0) {
             echo "[WARNING] \"{$label}\": {$warnCount} warning trap(s) ({$window}) | {$perfdata}\n";
-            exit(1);
+            $this->_doExit(1);
         }
         if ($unknCount > 0) {
             echo "[UNKNOWN] \"{$label}\": {$unknCount} unknown trap(s) ({$window}) | {$perfdata}\n";
-            exit(3);
+            $this->_doExit(3);
         }
         if ($matched > 0) {
             echo "[OK] \"{$label}\": {$matched} info trap(s) ({$window}) | {$perfdata}\n";
-            exit(0);
+            $this->_doExit(0);
         }
         echo "[OK] No Traps found ({$window}) | {$perfdata}\n";
-        exit(0);
+        $this->_doExit(0);
     }
 
     /**
@@ -190,16 +206,14 @@ class CheckCommand extends Command
      *   --all             Show all traps regardless of severity (overrides --severity)
      *   --last-trap-only  Show only the most recently received trap; exit code based on that trap alone
      *   --reset-on-ok     If the most recent trap is OK-level (debug/info/notice), return OK regardless of older traps
-     *
-     * SEVERITY -> ICINGA STATE MAPPING
-     *
-     *   debug, info, notice           -> [OK]      (exit 0)
-     *   warning                       -> [WARNING]  (exit 1)
-     *   error, critical, alert, emergency -> [CRITICAL] (exit 2)
-     *   unknown                       -> [UNKNOWN]  (exit 3)
+     *   --passive         Also submit result to Icinga2 API
+     *   --passive-only    Submit to Icinga2 API only; exit 0
+     *   --passive-host    Icinga2 host object name
+     *   --passive-service Icinga2 service object name
      */
     public function hostAction(): void
     {
+        $this->_initPassive();
         $host         = $this->params->getRequired('host');
         $hours        = (int)$this->params->get('hours', 2);
         $unacked      = (bool)(int)$this->params->get('unacked', 1);
@@ -231,8 +245,6 @@ class CheckCommand extends Command
         $hostWhere  = ' AND (host_address = ? OR host_name = ? OR host_name = ?)';
         $hostParams = [$host, $host, $shortHost];
 
-        // For --last-trap-only / --reset-on-ok we need the absolute most recent trap,
-        // ignoring the severity filter (an info "all-clear" trap would otherwise be hidden).
         $lastReceived = null;
         if ($lastTrapOnly || $resetOnOk) {
             $lSql    = 'SELECT severity, trap_name, message, received_at FROM snmptrap WHERE received_at >= ?';
@@ -306,11 +318,10 @@ class CheckCommand extends Command
             $matchedCount
         );
 
-        // --last-trap-only: show the absolute most recent trap regardless of severity filter
         if ($lastTrapOnly) {
             if ($lastReceived === null) {
                 echo "[OK] No Traps found ({$window}) | {$perfdata}\n";
-                exit(0);
+                $this->_doExit(0);
             }
             [$label, $exitCode] = $this->_sevToIcingaState($lastReceived['severity'] ?? 'unknown');
             $msg      = $lastReceived['message'] ?? $lastReceived['trap_name'] ?? '';
@@ -318,10 +329,9 @@ class CheckCommand extends Command
                 ? ' (Received: ' . substr($lastReceived['received_at'], 0, 19) . ')'
                 : '';
             echo "[{$label}] {$msg}{$received} | {$perfdata}\n";
-            exit($exitCode);
+            $this->_doExit($exitCode);
         }
 
-        // --reset-on-ok: if the absolute most recent trap is OK-level, force OK
         if ($resetOnOk && $lastReceived !== null) {
             [, $lastExitCode] = $this->_sevToIcingaState($lastReceived['severity'] ?? 'unknown');
             if ($lastExitCode === 0) {
@@ -330,7 +340,7 @@ class CheckCommand extends Command
                     ? ' (Received: ' . substr($lastReceived['received_at'], 0, 19) . ')'
                     : '';
                 echo "[OK] {$msg}{$received} | {$perfdata}\n";
-                exit(0);
+                $this->_doExit(0);
             }
         }
 
@@ -357,10 +367,9 @@ class CheckCommand extends Command
                     : ($warnCount > 0 ? "{$warnCount} warning trap(s)" : "{$matchedCount} info trap(s)");
                 echo "[{$overallStatus}] {$summary} ({$window}) | {$perfdata}\n";
             }
-            exit($overallExitCode);
+            $this->_doExit($overallExitCode);
         }
 
-        // Verbose: one line per trap, worst severity first; perfdata on first line only
         usort($matched, fn($a, $b) => $b['sevNum'] <=> $a['sevNum']);
         $first = true;
         foreach ($matched as $t) {
@@ -374,7 +383,7 @@ class CheckCommand extends Command
                 echo "[{$label}] {$msg}{$received}\n";
             }
         }
-        exit($overallExitCode);
+        $this->_doExit($overallExitCode);
     }
 
     /**
@@ -389,9 +398,14 @@ class CheckCommand extends Command
      *   --satellite      Satellite ID as configured in SATELLITE_ID (required)
      *   --warn-minutes   Warn if no beacon received within this many minutes (default: 10)
      *   --crit-minutes   Critical if no beacon received within this many minutes (default: 60)
+     *   --passive        Also submit result to Icinga2 API
+     *   --passive-only   Submit to Icinga2 API only; exit 0
+     *   --passive-host   Icinga2 host object name
+     *   --passive-service Icinga2 service object name
      */
     public function satelliteAction(): void
     {
+        $this->_initPassive();
         $satId    = $this->params->getRequired('satellite');
         $warnMins = (int)$this->params->get('warn-minutes', 10);
         $critMins = (int)$this->params->get('crit-minutes', 60);
@@ -402,8 +416,8 @@ class CheckCommand extends Command
         $sat = $stmt->fetch();
 
         if (!$sat) {
-            echo "[UNKNOWN] Satellite '{$satId}' not found — no beacon or trap received yet\n";
-            exit(3);
+            echo "[UNKNOWN] Satellite '{$satId}' not found - no beacon or trap received yet\n";
+            $this->_doExit(3);
         }
 
         $trapCount  = (int)($sat['trap_count'] ?? 0);
@@ -412,13 +426,13 @@ class CheckCommand extends Command
         if (!$lastBeacon) {
             $perfdata = "beacon_age_seconds=U trap_count={$trapCount}";
             echo "[UNKNOWN] Satellite '{$satId}' has never sent a beacon | {$perfdata}\n";
-            exit(3);
+            $this->_doExit(3);
         }
 
         $beaconTime = strtotime($lastBeacon);
         if ($beaconTime === false) {
-            echo "[UNKNOWN] Satellite '{$satId}' — cannot parse beacon timestamp\n";
-            exit(3);
+            echo "[UNKNOWN] Satellite '{$satId}' - cannot parse beacon timestamp\n";
+            $this->_doExit(3);
         }
 
         $ageSeconds = max(0, time() - $beaconTime);
@@ -440,17 +454,17 @@ class CheckCommand extends Command
         if ($ageSeconds >= $critSecs) {
             echo "[CRITICAL] Satellite '{$satId}' last beacon {$ageStr} ago"
                 . " (threshold: {$critMins}min) | {$perfdata}\n";
-            exit(2);
+            $this->_doExit(2);
         }
         if ($ageSeconds >= $warnSecs) {
             echo "[WARNING] Satellite '{$satId}' last beacon {$ageStr} ago"
                 . " (threshold: {$warnMins}min) | {$perfdata}\n";
-            exit(1);
+            $this->_doExit(1);
         }
 
         echo "[OK] Satellite '{$satId}' last beacon {$ageStr} ago,"
             . " {$trapCount} trap(s) forwarded | {$perfdata}\n";
-        exit(0);
+        $this->_doExit(0);
     }
 
     /**
@@ -462,16 +476,19 @@ class CheckCommand extends Command
      *
      * OPTIONS
      *
-     *   --host      Redis host (default: from daemon.conf, fallback 127.0.0.1)
-     *   --port      Redis port (default: from daemon.conf, fallback 6381)
-     *   --password  Redis password (default: from daemon.conf)
+     *   --host      Redis host (default: from config.ini, fallback 127.0.0.1)
+     *   --port      Redis port (default: from config.ini, fallback 6381)
+     *   --password  Redis password (default: from config.ini)
      *   --db        Redis DB index (default: 0)
      *   --key       Queue list key to check depth of (default: snmptraps:incoming)
      *   --warn      Queue depth warning threshold (default: 1000)
      *   --crit      Queue depth critical threshold (default: 5000)
+     *   --passive   Also submit result to Icinga2 API
+     *   --passive-only Submit to Icinga2 API only; exit 0
      */
     public function redisAction(): void
     {
+        $this->_initPassive();
         $daemonConf = '/etc/icingaweb2/modules/snmptraps/daemon.conf';
         $ini        = @parse_ini_file($daemonConf, true) ?: [];
 
@@ -535,22 +552,111 @@ class CheckCommand extends Command
 
             if ($queueDepth >= $critQ) {
                 echo "[CRITICAL] Redis {$host}:{$port} queue={$queueDepth} (crit>={$critQ}) | {$perfdata}\n";
-                exit(2);
+                $this->_doExit(2);
             }
             if ($queueDepth >= $warnQ) {
                 echo "[WARNING] Redis {$host}:{$port} queue={$queueDepth} (warn>={$warnQ}) | {$perfdata}\n";
-                exit(1);
+                $this->_doExit(1);
             }
 
             echo "[OK] Redis {$version} at {$host}:{$port},"
                 . " queue={$queueDepth}, mem={$memMb}MB, uptime={$uptimeStr} | {$perfdata}\n";
-            exit(0);
+            $this->_doExit(0);
 
         } catch (\RuntimeException $e) {
             echo "[CRITICAL] Redis at {$host}:{$port} unreachable: " . $e->getMessage() . " | {$perfdata}\n";
-            exit(2);
+            $this->_doExit(2);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Passive check support
+    // -------------------------------------------------------------------------
+
+    private function _initPassive(): void
+    {
+        $this->_passive     = $this->params->get('passive')      !== null;
+        $this->_passiveOnly = $this->params->get('passive-only') !== null;
+        if (!$this->_passive && !$this->_passiveOnly) {
+            return;
+        }
+        ob_start();
+        $self = $this;
+        register_shutdown_function(static function() use ($self) {
+            $output = ob_get_clean() ?? '';
+            if (!$self->_passiveOnly) {
+                echo $output;
+            }
+            $self->_submitPassive(rtrim($output), $self->_passiveExitCode);
+        });
+    }
+
+    private function _doExit(int $code): never
+    {
+        $this->_passiveExitCode = $code;
+        exit($this->_passiveOnly ? 0 : $code);
+    }
+
+    private function _submitPassive(string $output, int $exitCode): void
+    {
+        $cfg  = Config::module('snmptraps')->getSection('icinga2api');
+        $url  = rtrim(
+            (string)($this->params->get('icinga2-url')  ?? $cfg->get('url',      'https://localhost:5665')),
+            '/'
+        );
+        $user = (string)($this->params->get('icinga2-user')  ?? $cfg->get('username', ''));
+        $pass = (string)($this->params->get('icinga2-pass')  ?? $cfg->get('password', ''));
+        $ssl  = (bool)(int)($cfg->get('verify_ssl', '0'));
+
+        $passiveHost    = (string)($this->params->get('passive-host',    '') ?? '');
+        $passiveService = (string)($this->params->get('passive-service', '') ?? '');
+
+        if ($passiveHost === '' || $user === '') {
+            fwrite(STDERR, "snmptraps: passive submission skipped - --passive-host and [icinga2api] username required\n");
+            return;
+        }
+
+        $filter = $passiveService !== ''
+            ? "host.name==\"{$passiveHost}\" && service.name==\"{$passiveService}\""
+            : "host.name==\"{$passiveHost}\"";
+        $type = $passiveService !== '' ? 'Service' : 'Host';
+
+        $body = json_encode([
+            'type'          => $type,
+            'filter'        => $filter,
+            'exit_status'   => $exitCode,
+            'plugin_output' => $output,
+            'check_source'  => 'snmptraps',
+        ]);
+
+        $ctx = stream_context_create([
+            'http' => [
+                'method'        => 'POST',
+                'header'        => implode("\r\n", [
+                    'Authorization: Basic ' . base64_encode("{$user}:{$pass}"),
+                    'Accept: application/json',
+                    'Content-Type: application/json',
+                    'Content-Length: ' . strlen($body),
+                ]),
+                'content'       => $body,
+                'ignore_errors' => true,
+                'timeout'       => 5,
+            ],
+            'ssl'  => [
+                'verify_peer'      => $ssl,
+                'verify_peer_name' => $ssl,
+            ],
+        ]);
+
+        $result = @file_get_contents("{$url}/v1/actions/process-check-result", false, $ctx);
+        if ($result === false) {
+            fwrite(STDERR, "snmptraps: passive submission to {$url} failed\n");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Redis RESP helpers
+    // -------------------------------------------------------------------------
 
     /** Minimal inline Redis command sender (RESP protocol). */
     private function _rCmd($sock, array $args): mixed
@@ -608,6 +714,10 @@ class CheckCommand extends Command
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Shared helpers
+    // -------------------------------------------------------------------------
+
     /** Collapse newlines and runs of whitespace so messages stay on a single output line. */
     private function _oneliner(string $msg): string
     {
@@ -657,7 +767,7 @@ class CheckCommand extends Command
             ]);
         } catch (\PDOException $e) {
             echo "[UNKNOWN] DB connection failed: " . $e->getMessage() . "\n";
-            exit(3);
+            $this->_doExit(3);
         }
     }
 

@@ -85,11 +85,12 @@ CREATE TABLE IF NOT EXISTS `snmptrap_filter` (
     `description`   TEXT            DEFAULT NULL,
     `priority`      INT             NOT NULL DEFAULT 100 COMMENT 'Lower = evaluated first',
     `enabled`       TINYINT(1)      NOT NULL DEFAULT 1,
-    `action`        ENUM('drop','accept','set_severity','add_tag') NOT NULL DEFAULT 'drop'
-                    COMMENT 'drop: discard, accept: short-circuit further rules, set_severity/add_tag: mutate then continue',
+    `action`        ENUM('drop','accept','set_severity','add_tag','merge') NOT NULL DEFAULT 'drop'
+                    COMMENT 'drop: discard, accept: short-circuit, merge: fold into existing host trap, set_severity/add_tag: mutate',
     `action_param`  VARCHAR(255)    DEFAULT NULL COMMENT 'severity value for set_severity or tag string for add_tag',
+    `match_mode`    VARCHAR(3)      NOT NULL DEFAULT 'all' COMMENT 'all = AND, any = OR',
     `conditions`    JSON            NOT NULL
-                    COMMENT 'Array of {field, operator, value} objects - all must match (AND), multiple rules are OR',
+                    COMMENT 'Array of {field, operator, value} objects',
     `created_at`    DATETIME        NOT NULL,
     `created_by`    VARCHAR(255)    DEFAULT NULL,
     `updated_at`    DATETIME        DEFAULT NULL,

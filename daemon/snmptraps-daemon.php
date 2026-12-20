@@ -58,7 +58,7 @@ function ber_read_len(string $data, int &$pos): int
     }
     $numBytes = $b & 0x7F;
     if ($numBytes === 0) {
-        return 0;  // indefinite length — not used in SNMP
+        return 0;  // indefinite length - not used in SNMP
     }
     $len = 0;
     for ($i = 0; $i < $numBytes; $i++) {
@@ -224,7 +224,7 @@ function parse_varbinds(string $data): array
 }
 
 // ---------------------------------------------------------------------------
-// SNMPv3 / USM support — RFC 3414 (USM), RFC 3826 (AES)
+// SNMPv3 / USM support - RFC 3414 (USM), RFC 3826 (AES)
 // ---------------------------------------------------------------------------
 
 /** Map protocol name to PHP hash algorithm. */
@@ -256,7 +256,7 @@ function snmpv3_hmac_trunclen(string $proto): int
 }
 
 /**
- * RFC 3414 §A.2.1 — Password-to-Key with engine-ID localisation.
+ * RFC 3414 §A.2.1 - Password-to-Key with engine-ID localisation.
  * Hashes exactly 1,048,576 bytes of cycling password, then localises
  * the result against the engine ID. Results are cached by (algo, engineID, password).
  */
@@ -295,7 +295,7 @@ function snmpv3_password_to_key(string $password, string $engineIdBin, string $h
 }
 
 /**
- * RFC 3414 §3.3.3 — Verify USM authentication.
+ * RFC 3414 §3.3.3 - Verify USM authentication.
  * Zeros the authParameters TLV in the raw packet, recomputes HMAC,
  * and compares the truncated result with the value from the message.
  */
@@ -433,11 +433,11 @@ function parse_snmpv3_message(string $packet, string $sourceIp, array $v3users):
         $privFlag = ($flagByte & 0x02) !== 0;
         // Only USM (msgSecurityModel = 3) is supported
         if (decode_integer($gf[3]['value']) !== 3) {
-            daemon_log('DEBUG', 'SNMPv3: non-USM security model from ' . $sourceIp . ' — skipped');
+            daemon_log('DEBUG', 'SNMPv3: non-USM security model from ' . $sourceIp . ' - skipped');
             return null;
         }
 
-        // msgSecurityParameters — OCTET STRING wrapping BER-encoded USMSecurityParameters
+        // msgSecurityParameters - OCTET STRING wrapping BER-encoded USMSecurityParameters
         if ($ch[2]['tag'] !== ASN_OCTETSTR) {
             return null;
         }
@@ -461,7 +461,7 @@ function parse_snmpv3_message(string $packet, string $sourceIp, array $v3users):
         if (!isset($v3users[$userName])) {
             if (isset($v3users["\0accept_any"])) {
                 if ($privFlag) {
-                    // Cannot decrypt without credentials — drop encrypted traps from unknown users
+                    // Cannot decrypt without credentials - drop encrypted traps from unknown users
                     daemon_log('DEBUG', "SNMPv3: dropping encrypted trap from unknown user '{$userName}' (accept_any cannot decrypt)");
                     return null;
                 }
@@ -670,7 +670,7 @@ function parse_snmp_trap(string $packet, string $sourceIp, array $v3users = []):
             $filteredVarbinds = [];
             foreach ($varbinds as $vb) {
                 if ($vb['oid'] === '1.3.6.1.2.1.1.3.0') {
-                    continue;  // sysUpTime.0 — skip
+                    continue;  // sysUpTime.0 - skip
                 }
                 if ($vb['oid'] === '1.3.6.1.6.3.1.1.4.1.0') {
                     $trapOid = $vb['value'];  // snmpTrapOID.0 value = the trap OID
@@ -726,7 +726,7 @@ $DEFAULTS = [
         'socket'   => '',
         'charset'  => 'utf8mb4',
     ],
-    // SNMPv3 users — format:  username = authproto:authpassword:privproto:privpassword
+    // SNMPv3 users - format:  username = authproto:authpassword:privproto:privpassword
     //                      or: username = authproto:authpassword   (authNoPriv)
     //                      or: username = noauth                   (noAuthNoPriv)
     // Auth protocols:  md5, sha (sha1), sha256, sha384, sha512
@@ -738,10 +738,10 @@ $DEFAULTS = [
         'auto_ack_hours'              => '0',
     ],
     // Trap spool: decouples UDP receive from DB writes for high-volume environments.
-    // type = none  — direct write (default)
-    // type = file  — atomic JSON files under <dir>/incoming/
-    // type = redis — LPUSH/RPOP via a dedicated Redis instance
-    // fallback = file — when type=redis, write to file spool if Redis is unreachable
+    // type = none  - direct write (default)
+    // type = file  - atomic JSON files under <dir>/incoming/
+    // type = redis - LPUSH/RPOP via a dedicated Redis instance
+    // fallback = file - when type=redis, write to file spool if Redis is unreachable
     'spool' => [
         'type'     => 'none',
         'dir'      => '/var/spool/icingatrap',
@@ -1002,10 +1002,18 @@ class DaemonFilterEngine
     public function reload(): void
     {
         try {
-            $rows  = $this->db->fetchAll(
-                'SELECT name, action, action_param, conditions '
-                . 'FROM snmptrap_filter WHERE enabled = 1 ORDER BY priority ASC, id ASC'
-            );
+            try {
+                $rows = $this->db->fetchAll(
+                    'SELECT name, action, action_param, conditions, match_mode '
+                    . 'FROM snmptrap_filter WHERE enabled = 1 ORDER BY priority ASC, id ASC'
+                );
+            } catch (\Throwable $_) {
+                // match_mode column not yet migrated - fall back
+                $rows = $this->db->fetchAll(
+                    'SELECT name, action, action_param, conditions '
+                    . 'FROM snmptrap_filter WHERE enabled = 1 ORDER BY priority ASC, id ASC'
+                );
+            }
             $rules = [];
             foreach ($rows as $row) {
                 $conds = $row['conditions'];
@@ -1016,6 +1024,7 @@ class DaemonFilterEngine
                     'name'         => $row['name'],
                     'action'       => $row['action'],
                     'action_param' => $row['action_param'],
+                    'match_mode'   => $row['match_mode'] ?? 'all',
                     'conditions'   => $conds,
                 ];
             }
@@ -1041,14 +1050,15 @@ class DaemonFilterEngine
             if (empty($conditions)) {
                 continue;
             }
-            $allMatch = true;
+            $isOr = ($rule['match_mode'] ?? 'all') === 'any';
+            $matched = false;
             foreach ($conditions as $cond) {
-                if (!$this->matchCondition($cond, $trap)) {
-                    $allMatch = false;
-                    break;
-                }
+                $condMatch = $this->matchCondition($cond, $trap);
+                if ($isOr && $condMatch) { $matched = true; break; }
+                if (!$isOr && !$condMatch) { $matched = false; break 1; }
+                $matched = true;
             }
-            if (!$allMatch) {
+            if (!$matched) {
                 continue;
             }
             $action = $rule['action'];
@@ -1060,6 +1070,10 @@ class DaemonFilterEngine
             }
             if ($action === 'accept') {
                 return $trap;
+            }
+            if ($action === 'merge') {
+                // Store merge strategy in trap; default is 'resolved' (prefer named OID)
+                $trap['__filter_merge'] = ($param !== null && $param !== '') ? $param : 'resolved';
             }
             if ($action === 'set_severity' && $param) {
                 $trap['severity'] = $param;
@@ -1083,6 +1097,33 @@ class DaemonFilterEngine
             $values = array_column($trap['varbinds'] ?? [], 'value');
         } elseif ($field === 'snmpv3_user') {
             $values = [(string)($trap['community'] ?? '')];
+        } elseif ($field === 'received_hour') {
+            // Hour of day (0-23) extracted from received_at - useful for maintenance windows
+            $ts = strtotime((string)($trap['received_at'] ?? 'now'));
+            $values = [(string)(int)date('G', $ts !== false ? $ts : time())];
+        } elseif ($field === 'received_weekday') {
+            // Day of week: 0=Sunday ... 6=Saturday
+            $ts = strtotime((string)($trap['received_at'] ?? 'now'));
+            $values = [(string)(int)date('w', $ts !== false ? $ts : time())];
+        } elseif ($field === 'received_within') {
+            // Matches when an existing unacknowledged trap from the same host was received
+            // within the last N seconds (value = N). Use operator "eq" value "1" to assert match.
+            // Designed for use with action "merge" to replicate auto-merge via filter rules.
+            $seconds     = max(1, (int)$expected);
+            $windowStart = date('Y-m-d H:i:s', time() - $seconds);
+            $found       = false;
+            try {
+                $pdo = $this->db->connection();
+                $st  = $pdo->prepare(
+                    'SELECT 1 FROM snmptrap'
+                    . ' WHERE host_address = ? AND acknowledged = 0'
+                    . ' AND COALESCE(last_seen_at, received_at) >= ?'
+                    . ' LIMIT 1'
+                );
+                $st->execute([$trap['host_address'] ?? '', $windowStart]);
+                $found = (bool)$st->fetchColumn();
+            } catch (\Throwable $_) {}
+            return $found;
         } else {
             $values = [(string)($trap[$field] ?? '')];
         }
@@ -1135,7 +1176,7 @@ class DaemonOidResolver
     // Well-known standard SNMP OIDs resolved without MIB uploads.
     // These are merged into $oidMap on reload; DB entries take precedence.
     private const BUILTIN_OIDS = [
-        // SNMPv2-MIB / RFC1213 — system group
+        // SNMPv2-MIB / RFC1213 - system group
         '1.3.6.1.2.1.1.1'  => 'sysDescr',
         '1.3.6.1.2.1.1.2'  => 'sysObjectID',
         '1.3.6.1.2.1.1.3'  => 'sysUpTime',
@@ -1143,19 +1184,19 @@ class DaemonOidResolver
         '1.3.6.1.2.1.1.5'  => 'sysName',
         '1.3.6.1.2.1.1.6'  => 'sysLocation',
         '1.3.6.1.2.1.1.7'  => 'sysServices',
-        // SNMPv2-MIB — trap infrastructure
+        // SNMPv2-MIB - trap infrastructure
         '1.3.6.1.6.3.1.1.4.1'  => 'snmpTrapOID',
         '1.3.6.1.6.3.1.1.4.3'  => 'snmpTrapEnterprise',
         '1.3.6.1.6.3.18.1.3'   => 'snmpTrapAddress',
         '1.3.6.1.6.3.18.1.4'   => 'snmpTrapCommunity',
-        // SNMPv2-MIB — standard trap types
+        // SNMPv2-MIB - standard trap types
         '1.3.6.1.6.3.1.1.5.1'  => 'coldStart',
         '1.3.6.1.6.3.1.1.5.2'  => 'warmStart',
         '1.3.6.1.6.3.1.1.5.3'  => 'linkDown',
         '1.3.6.1.6.3.1.1.5.4'  => 'linkUp',
         '1.3.6.1.6.3.1.1.5.5'  => 'authenticationFailure',
         '1.3.6.1.6.3.1.1.5.6'  => 'egpNeighborLoss',
-        // IF-MIB — ifTable
+        // IF-MIB - ifTable
         '1.3.6.1.2.1.2.1'      => 'ifNumber',
         '1.3.6.1.2.1.2.2.1.1'  => 'ifIndex',
         '1.3.6.1.2.1.2.2.1.2'  => 'ifDescr',
@@ -1168,7 +1209,7 @@ class DaemonOidResolver
         '1.3.6.1.2.1.2.2.1.9'  => 'ifLastChange',
         '1.3.6.1.2.1.2.2.1.10' => 'ifInOctets',
         '1.3.6.1.2.1.2.2.1.16' => 'ifOutOctets',
-        // IF-MIB — ifXTable (high-capacity)
+        // IF-MIB - ifXTable (high-capacity)
         '1.3.6.1.2.1.31.1.1.1.1'  => 'ifName',
         '1.3.6.1.2.1.31.1.1.1.6'  => 'ifHCInOctets',
         '1.3.6.1.2.1.31.1.1.1.10' => 'ifHCOutOctets',
@@ -1197,7 +1238,7 @@ class DaemonOidResolver
         '1.3.6.1.2.1.47.1.1.1.1.11' => 'entPhysicalSerialNum',
         '1.3.6.1.2.1.47.1.1.1.1.13' => 'entPhysicalModelName',
         '1.3.6.1.2.1.47.2.0.1'      => 'entConfigChange',
-        // LLDP-MIB (IEEE 802.1AB — 1.0.8802.1.1.2)
+        // LLDP-MIB (IEEE 802.1AB - 1.0.8802.1.1.2)
         '1.0.8802.1.1.2.1.3.1'     => 'lldpLocChassisIdSubtype',
         '1.0.8802.1.1.2.1.3.2'     => 'lldpLocChassisId',
         '1.0.8802.1.1.2.1.3.3'     => 'lldpLocSysName',
@@ -1294,11 +1335,34 @@ class DaemonTrapWriter
 {
     private DaemonDB $db;
     private bool $dedupEnabled;
+    private int $autoMergeWindow;
 
-    public function __construct(DaemonDB $db, bool $dedupEnabled = true)
+    public function __construct(DaemonDB $db, bool $dedupEnabled = true, int $autoMergeWindow = 0)
     {
-        $this->db           = $db;
-        $this->dedupEnabled = $dedupEnabled;
+        $this->db              = $db;
+        $this->dedupEnabled    = $dedupEnabled;
+        $this->autoMergeWindow = $autoMergeWindow;
+    }
+
+    /**
+     * Returns [trap_name, trap_oid] from the incoming $trap if it has a better-resolved name
+     * than the existing DB row, or null if no update needed.
+     * "Better" means a non-empty symbolic name that is not the same as the raw OID string.
+     */
+    private function _betterName(array $trap, array $existingRow): ?array
+    {
+        $newName  = (string)($trap['trap_name'] ?? '');
+        $newOid   = (string)($trap['trap_oid']  ?? '');
+        $oldName  = (string)($existingRow['trap_name'] ?? '');
+        $oldOid   = (string)($existingRow['trap_oid']  ?? '');
+
+        $newIsResolved = ($newName !== '' && $newName !== $newOid);
+        $oldIsResolved = ($oldName !== '' && $oldName !== $oldOid);
+
+        if ($newIsResolved && !$oldIsResolved) {
+            return [$newName, $newOid];
+        }
+        return null;
     }
 
     public function write(array $trap): ?int
@@ -1333,7 +1397,104 @@ class DaemonTrapWriter
                 }
             }
 
-            // New trap — try with dedup columns, fall back to base columns if schema is old
+            // Filter-rule merge: a filter rule with action=merge flagged this trap.
+            // Strategy is stored in __filter_merge: 'resolved', 'first', or a specific OID string.
+            if (!empty($trap['__filter_merge'])) {
+                $strategy    = (string)$trap['__filter_merge'];
+                $host        = $trap['host_address'] ?? '';
+                $existingRow = null;
+                try {
+                    if ($strategy === 'first') {
+                        // Oldest unacknowledged trap from same host
+                        $st = $pdo->prepare(
+                            'SELECT id, trap_oid, trap_name FROM snmptrap'
+                            . ' WHERE host_address = ? AND acknowledged = 0'
+                            . ' ORDER BY received_at ASC, id ASC LIMIT 1'
+                        );
+                        $st->execute([$host]);
+                    } elseif ($strategy !== 'resolved') {
+                        // Specific OID - find most recent unacknowledged trap with that OID
+                        $st = $pdo->prepare(
+                            'SELECT id, trap_oid, trap_name FROM snmptrap'
+                            . ' WHERE host_address = ? AND trap_oid = ? AND acknowledged = 0'
+                            . ' ORDER BY COALESCE(last_seen_at, received_at) DESC, id DESC LIMIT 1'
+                        );
+                        $st->execute([$host, $strategy]);
+                    } else {
+                        // 'resolved' (default): prefer trap with a symbolic name, fall back to any
+                        $st = $pdo->prepare(
+                            'SELECT id, trap_oid, trap_name FROM snmptrap'
+                            . ' WHERE host_address = ? AND acknowledged = 0'
+                            . " AND trap_name IS NOT NULL AND trap_name != '' AND trap_name != trap_oid"
+                            . ' ORDER BY COALESCE(last_seen_at, received_at) DESC, id DESC LIMIT 1'
+                        );
+                        $st->execute([$host]);
+                        $existingRow = $st->fetch(\PDO::FETCH_ASSOC) ?: null;
+                        // Fallback: any trap if none with a resolved name exists
+                        if ($existingRow === null) {
+                            $st = $pdo->prepare(
+                                'SELECT id, trap_oid, trap_name FROM snmptrap'
+                                . ' WHERE host_address = ? AND acknowledged = 0'
+                                . ' ORDER BY COALESCE(last_seen_at, received_at) DESC, id DESC LIMIT 1'
+                            );
+                            $st->execute([$host]);
+                        }
+                    }
+                    if ($existingRow === null) {
+                        $existingRow = $st->fetch(\PDO::FETCH_ASSOC) ?: null;
+                    }
+                } catch (\Throwable $_) {}
+
+                if ($existingRow !== null) {
+                    try {
+                        $nameUpdate = $this->_betterName($trap, $existingRow);
+                        $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?';
+                        $params = [$now];
+                        if ($nameUpdate !== null) { $sql .= ', trap_name = ?, trap_oid = ?'; $params[] = $nameUpdate[0]; $params[] = $nameUpdate[1]; }
+                        $sql .= ' WHERE id = ?';
+                        $params[] = (int)$existingRow['id'];
+                        $pdo->prepare($sql)->execute($params);
+                        $pdo->commit();
+                        return (int)$existingRow['id'];
+                    } catch (\Throwable $_) {}
+                }
+                // No existing trap found - fall through to normal insert
+            }
+
+            // Auto-merge: fold trap into a recent one from the same host within the time window.
+            // Matches any severity (devices often emit multiple OIDs for one event).
+            // Uses COALESCE(last_seen_at, received_at) so recently-deduped traps stay in the window.
+            if ($this->autoMergeWindow > 0) {
+                $windowStart = date('Y-m-d H:i:s', strtotime($now) - $this->autoMergeWindow);
+                $coalesce    = $isPg ? 'COALESCE(last_seen_at, received_at)' : 'COALESCE(last_seen_at, received_at)';
+                $existingRow = null;
+                try {
+                    $st = $pdo->prepare(
+                        "SELECT id, trap_oid, trap_name FROM snmptrap"
+                        . " WHERE host_address = ? AND acknowledged = 0"
+                        . " AND {$coalesce} >= ?"
+                        . ' ORDER BY id DESC LIMIT 1'
+                    );
+                    $st->execute([$trap['host_address'] ?? '', $windowStart]);
+                    $existingRow = $st->fetch(\PDO::FETCH_ASSOC) ?: null;
+                } catch (\Throwable $_) {}
+
+                if ($existingRow !== null) {
+                    try {
+                        $nameUpdate = $this->_betterName($trap, $existingRow);
+                        $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?';
+                        $params = [$now];
+                        if ($nameUpdate !== null) { $sql .= ', trap_name = ?, trap_oid = ?'; $params[] = $nameUpdate[0]; $params[] = $nameUpdate[1]; }
+                        $sql .= ' WHERE id = ?';
+                        $params[] = (int)$existingRow['id'];
+                        $pdo->prepare($sql)->execute($params);
+                        $pdo->commit();
+                        return (int)$existingRow['id'];
+                    } catch (\Throwable $_) {}
+                }
+            }
+
+            // New trap - try with dedup columns, fall back to base columns if schema is old
             $trapId = null;
             try {
                 $pdo->prepare(
@@ -1352,7 +1513,7 @@ class DaemonTrapWriter
                 $trapId = $isPg ? (int)$pdo->query('SELECT lastval()')->fetchColumn()
                                 : (int)$pdo->lastInsertId();
             } catch (\Throwable $_) {
-                // Schema migration not yet applied — insert without dedup columns
+                // Schema migration not yet applied - insert without dedup columns
                 $pdo->prepare(
                     'INSERT INTO snmptrap (received_at, host_address, host_name, community, snmp_version,'
                     . ' trap_oid, trap_name, enterprise_oid, generic_trap, specific_trap, severity, message)'
@@ -1390,7 +1551,7 @@ class DaemonTrapWriter
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Redis client (RESP protocol) — no extension required
+// Minimal Redis client (RESP protocol) - no extension required
 // ---------------------------------------------------------------------------
 class MinimalRedisClient
 {
@@ -1505,7 +1666,7 @@ class MinimalRedisClient
 }
 
 // ---------------------------------------------------------------------------
-// Spool manager — file or Redis buffer for high-volume trap decoupling
+// Spool manager - file or Redis buffer for high-volume trap decoupling
 // ---------------------------------------------------------------------------
 class SpoolManager
 {
@@ -1542,11 +1703,11 @@ class SpoolManager
                 }
             } catch (\Throwable $e) {
                 if ($this->fileFallback) {
-                    daemon_log('WARNING', 'Redis spool unavailable: ' . $e->getMessage() . ' — using file fallback');
+                    daemon_log('WARNING', 'Redis spool unavailable: ' . $e->getMessage() . ' - using file fallback');
                     $this->redis = null;
                     // keep type=redis so we retry Redis on each write (via spoolRedis fallback path)
                 } else {
-                    daemon_log('ERROR', 'Redis spool unavailable: ' . $e->getMessage() . ' — falling back to direct write');
+                    daemon_log('ERROR', 'Redis spool unavailable: ' . $e->getMessage() . ' - falling back to direct write');
                     $this->redis = null;
                     $this->type  = 'none';
                 }
@@ -1596,7 +1757,7 @@ class SpoolManager
         } else {
             $err = error_get_last();
             daemon_log('WARNING', 'File spool write failed: ' . $dest
-                . ' — ' . ($err['message'] ?? 'unknown error'));
+                . ' - ' . ($err['message'] ?? 'unknown error'));
         }
     }
 
@@ -1623,11 +1784,11 @@ class SpoolManager
                 return;
             } catch (\Throwable $e) {
                 daemon_log('WARNING', 'Redis spool write failed: ' . $e->getMessage()
-                    . ($this->fileFallback ? ' — writing to file fallback' : ''));
+                    . ($this->fileFallback ? ' - writing to file fallback' : ''));
                 $this->redis = null; // mark dead until next reconnect attempt
             }
         }
-        // Redis unavailable — write to file fallback if configured, else discard
+        // Redis unavailable - write to file fallback if configured, else discard
         if ($this->fileFallback) {
             $this->spoolFile($rawTrap);
         }
@@ -1652,7 +1813,7 @@ class SpoolManager
 }
 
 // ---------------------------------------------------------------------------
-// Trap processor — resolve → filter → render → write
+// Trap processor - resolve → filter → render → write
 // ---------------------------------------------------------------------------
 function render_message(array $trap, ?string $template): string
 {
@@ -1838,7 +1999,7 @@ function process_trap(
 }
 
 // ---------------------------------------------------------------------------
-// Auto-expiry housekeeping — per monitor-rule auto-acknowledge
+// Auto-expiry housekeeping - per monitor-rule auto-acknowledge
 // ---------------------------------------------------------------------------
 function housekeeping_auto_expiry(DaemonDB $db, bool $isPg): void
 {
@@ -2021,8 +2182,9 @@ try {
 
 $filters  = new DaemonFilterEngine($db);
 $resolver = new DaemonOidResolver($db);
-$dedupEnabled = ($cfg['daemon']['dedup_enabled'] ?? '1') !== '0';
-$writer       = new DaemonTrapWriter($db, $dedupEnabled);
+$dedupEnabled    = ($cfg['daemon']['dedup_enabled']     ?? '1') !== '0';
+$autoMergeWindow = (int)($cfg['daemon']['auto_merge_window'] ?? 0);
+$writer          = new DaemonTrapWriter($db, $dedupEnabled, $autoMergeWindow);
 $filters->reload();
 
 $spoolType = strtolower(trim($cfg['spool']['type'] ?? 'none'));
@@ -2044,7 +2206,7 @@ if (isset($v3users["\0accept_any"])) {
     daemon_log('INFO', 'SNMPv3 accept_any mode enabled (unauthenticated traps accepted)');
 }
 
-// config.ini path for live reload — mtime is set AFTER privilege drop below
+// config.ini path for live reload - mtime is set AFTER privilege drop below
 $moduleConfigPath = $configPath !== '' ? dirname($configPath) . '/config.ini' : '';
 $configIniMtime   = 0; // initialised after drop_privileges() with daemon-user permissions
 
@@ -2110,7 +2272,7 @@ if (function_exists('pcntl_signal')) {
         $running = false;
     });
     pcntl_signal(SIGHUP, function () use (&$reloadRules) {
-        daemon_log('INFO', 'SIGHUP received — reloading filter rules');
+        daemon_log('INFO', 'SIGHUP received - reloading filter rules');
         $reloadRules = true;
     });
 }
@@ -2135,7 +2297,7 @@ while ($running) {
 
     if ($n === false) {
         $errno = socket_last_error();
-        if ($errno === 4 /* EINTR — interrupted by signal */) {
+        if ($errno === 4 /* EINTR - interrupted by signal */) {
             if (function_exists('pcntl_signal_dispatch')) {
                 pcntl_signal_dispatch();
             }
@@ -2159,7 +2321,7 @@ while ($running) {
         }
     }
 
-    // Drain spool queue — process buffered traps in idle time
+    // Drain spool queue - process buffered traps in idle time
     if ($spoolType !== 'none') {
         foreach ($spoolMgr->drainBatch(50) as $spooledTrap) {
             process_trap($spooledTrap, $filters, $resolver, $writer, $resolveHostnames);
@@ -2180,7 +2342,7 @@ while ($running) {
             if ($newV3users !== $v3users) {
                 $v3users = $newV3users;
                 $v3named = array_filter(array_keys($v3users), fn($k) => $k !== "\0accept_any");
-                daemon_log('INFO', 'SNMPv3 config reloaded — users: '
+                daemon_log('INFO', 'SNMPv3 config reloaded - users: '
                     . (!empty($v3named) ? implode(', ', $v3named) : 'none')
                     . (isset($v3users["\0accept_any"]) ? ' (accept_any)' : ''));
             }

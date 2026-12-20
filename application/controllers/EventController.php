@@ -78,9 +78,10 @@ class EventController extends Controller
         $this->view->totalPages  = (int) ceil($total / $perPage);
         $this->view->filters     = $filters;
         $this->view->search      = $search;
-        $this->view->canAck      = $this->hasPermission('snmptraps/acknowledge');
-        $this->view->canDelete   = $this->hasPermission('snmptraps/delete');
-        $this->view->chartData   = $this->backend->selectTrapChart($filters, $search);
+        $this->view->canAck          = $this->hasPermission('snmptraps/acknowledge');
+        $this->view->canDelete       = $this->hasPermission('snmptraps/delete');
+        $this->view->canManageFilters = $this->hasPermission('snmptraps/manage-filters');
+        $this->view->chartData       = $this->backend->selectTrapChart($filters, $search);
     }
 
     // -------------------------------------------------------------------------
@@ -101,8 +102,9 @@ class EventController extends Controller
         $this->view->title    = sprintf($this->translate('Trap #%d'), $id);
         $this->view->trap     = $trap;
         $this->view->varbinds = $this->backend->fetchVarbinds($id);
-        $this->view->canAck   = $this->hasPermission('snmptraps/acknowledge');
-        $this->view->canDelete = $this->hasPermission('snmptraps/delete');
+        $this->view->canAck          = $this->hasPermission('snmptraps/acknowledge');
+        $this->view->canDelete       = $this->hasPermission('snmptraps/delete');
+        $this->view->canManageFilters = $this->hasPermission('snmptraps/manage-filters');
     }
 
     // -------------------------------------------------------------------------
@@ -196,6 +198,26 @@ class EventController extends Controller
         }
         $search = !empty($post['q']) ? $post['q'] : null;
         $this->backend->acknowledgeAllTraps($filters, $search, $this->Auth()->getUser()->getUsername());
+        $this->redirectNow(Url::fromPath('snmptraps/event'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Merge selected traps into the oldest one
+    // -------------------------------------------------------------------------
+    public function mergeAction(): void
+    {
+        $this->assertPermission('snmptraps/delete');
+        $this->assertHttpMethod('POST');
+
+        $raw = $this->getRequest()->getPost('ids');
+        if (is_array($raw)) {
+            $ids = array_filter(array_map('intval', $raw));
+        } else {
+            $ids = array_filter(array_map('intval', explode(',', (string)$raw)));
+        }
+        if (count($ids) >= 2) {
+            $this->backend->mergeTraps(array_values($ids));
+        }
         $this->redirectNow(Url::fromPath('snmptraps/event'));
     }
 

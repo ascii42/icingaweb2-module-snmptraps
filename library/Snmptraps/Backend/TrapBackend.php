@@ -366,6 +366,60 @@ class TrapBackend
         ], implode(' AND ', $where));
     }
 
+    /**
+     * Merge multiple traps into the oldest one (lowest ID).
+     * Accumulates event_count, sets last_seen_at to the most recent timestamp,
+     * and removes the other traps.
+     *
+     * @param  int[] $ids
+     * @return array{primary_id:int, merged_count:int}
+     */
+    public function mergeTraps(array $ids): array
+    {
+        if (count($ids) < 2) {
+            return ['primary_id' => $ids[0] ?? 0, 'merged_count' => 0];
+        }
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+        sort($ids);
+
+        $rows = $this->db->fetchAll(
+            $this->db->select()
+                ->from('snmptrap', ['id', 'received_at', 'last_seen_at', 'event_count'])
+                ->where($this->db->quoteInto('id IN (?)', $ids))
+        );
+        if (empty($rows)) {
+            return ['primary_id' => 0, 'merged_count' => 0];
+        }
+
+        $primaryId    = $ids[0];
+        $totalCount   = 0;
+        $latestTime   = null;
+        foreach ($rows as $row) {
+            $row        = (array) $row;
+            $totalCount += max(1, (int)($row['event_count'] ?? 1));
+            $t1 = $row['received_at']  ?? null;
+            $t2 = $row['last_seen_at'] ?? null;
+            foreach ([$t1, $t2] as $t) {
+                if ($t && ($latestTime === null || $t > $latestTime)) {
+                    $latestTime = $t;
+                }
+            }
+        }
+
+        $removeIds = array_values(array_filter($ids, fn($i) => $i !== $primaryId));
+
+        $this->db->update('snmptrap', [
+            'event_count'  => $totalCount,
+            'last_seen_at' => $latestTime,
+        ], $this->db->quoteInto('id = ?', $primaryId));
+
+        if (!empty($removeIds)) {
+            $this->db->delete('snmptrap', $this->db->quoteInto('id IN (?)', $removeIds));
+        }
+
+        return ['primary_id' => $primaryId, 'merged_count' => count($removeIds)];
+    }
+
     public function deleteAllTraps(array $filters, ?string $search): int
     {
         $where = [];

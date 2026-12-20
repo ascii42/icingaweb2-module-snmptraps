@@ -36,6 +36,16 @@ filter_reload_interval = 60
 ; Resolve source IP addresses to hostnames (adds latency per trap)
 resolve_hostnames = 0
 
+; Deduplicate traps: fold repeats of the same host+OID into one event (increment event_count)
+dedup_enabled = 1
+
+; Auto-merge window in seconds (0 = disabled).
+; When > 0, any new trap from the same host+severity arriving within this window is folded
+; into an existing unacknowledged trap instead of creating a new entry.
+; Useful for devices that send multiple different OIDs for the same event (e.g. FortiGate diag traps).
+; Example: auto_merge_window = 5
+auto_merge_window = 0
+
 [database]
 ; Database type: mysql | pgsql
 type = mysql
