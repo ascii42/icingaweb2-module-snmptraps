@@ -223,6 +223,9 @@ class ApiController extends Controller
         // Derive severity: name heuristics first, then filter rules
         $severity = $this->nameBasedSeverity($trapName) ?? 'info';
         $severity = $this->applyFilterRules($pdo, $trapName, $trapOid, $community, $hostAddress, $severity, $varbinds);
+        if ($severity === 'drop') {
+            return true;   // silently drop — report as deduped so the sender doesn't retry
+        }
 
         // Insert new trap
         $pdo->prepare(
@@ -289,8 +292,8 @@ class ApiController extends Controller
     ): string {
         try {
             $rows = $pdo->query(
-                "SELECT conditions, action, action_param
-                   FROM snmptrap_filter_rule
+                "SELECT conditions, action, action_param, match_mode
+                   FROM snmptrap_filter
                   WHERE enabled = 1
                   ORDER BY priority ASC"
             )->fetchAll(\PDO::FETCH_ASSOC);
@@ -311,32 +314,42 @@ class ApiController extends Controller
             if (!is_array($conditions) || empty($conditions)) {
                 continue;
             }
-            $match = true;
+            $matchMode = ($row['match_mode'] ?? 'all') === 'any' ? 'any' : 'all';
+            $match = ($matchMode === 'all');   // all=true until a fail; any=false until a pass
             foreach ($conditions as $cond) {
                 $field    = $cond['field']    ?? '';
                 $operator = $cond['operator'] ?? '';
                 $expected = (string)($cond['value'] ?? '');
                 $actual   = (string)($fields[$field] ?? '');
                 switch ($operator) {
+                    case 'eq':
                     case 'equals':     $ok = strcasecmp($actual, $expected) === 0; break;
+                    case 'ne':         $ok = strcasecmp($actual, $expected) !== 0; break;
                     case 'contains':   $ok = stripos($actual, $expected) !== false; break;
                     case 'startswith': $ok = strncasecmp($actual, $expected, strlen($expected)) === 0; break;
                     case 'endswith':   $ok = strcasecmp(substr($actual, -strlen($expected)), $expected) === 0; break;
                     case 'regex':
                         $ok = @preg_match('/' . str_replace('/', '\/', $expected) . '/i', $actual) === 1;
                         break;
+                    case 'lt':         $ok = is_numeric($actual) && is_numeric($expected) && (float)$actual <  (float)$expected; break;
+                    case 'lte':        $ok = is_numeric($actual) && is_numeric($expected) && (float)$actual <= (float)$expected; break;
+                    case 'gt':         $ok = is_numeric($actual) && is_numeric($expected) && (float)$actual >  (float)$expected; break;
+                    case 'gte':        $ok = is_numeric($actual) && is_numeric($expected) && (float)$actual >= (float)$expected; break;
                     default:           $ok = false;
                 }
-                if (!$ok) { $match = false; break; }
+                if ($matchMode === 'all' && !$ok) { $match = false; break; }
+                if ($matchMode === 'any' &&  $ok) { $match = true;  break; }
             }
             if (!$match) {
                 continue;
             }
             $action = $row['action']       ?? '';
             $param  = $row['action_param'] ?? '';
-            if ($action === 'set_severity' && $param && !$severitySet) {
+            if ($action === 'set_severity' && $param !== '' && $param !== null && !$severitySet) {
                 $currentSeverity = $param;
                 $severitySet = true;
+            } elseif ($action === 'drop') {
+                return 'drop';
             }
         }
         return $currentSeverity;

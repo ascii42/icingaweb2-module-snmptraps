@@ -1055,9 +1055,9 @@ class DaemonFilterEngine
             $matched = false;
             foreach ($conditions as $cond) {
                 $condMatch = $this->matchCondition($cond, $trap);
-                if ($isOr && $condMatch) { $matched = true; break; }
-                if (!$isOr && !$condMatch) { $matched = false; break 1; }
-                $matched = true;
+                if ($isOr  &&  $condMatch) { $matched = true;  break; }
+                if (!$isOr && !$condMatch) { $matched = false; break; }
+                if (!$isOr) $matched = true;
             }
             if (!$matched) {
                 continue;
@@ -1346,6 +1346,12 @@ class DaemonTrapWriter
         $this->autoMergeWindow = $autoMergeWindow;
     }
 
+    private static function _maxSeverity(string $a, string $b): string
+    {
+        static $rank = ['info' => 0, 'notice' => 1, 'warning' => 2, 'critical' => 3, 'alert' => 4, 'emergency' => 5];
+        return ($rank[$b] ?? 0) > ($rank[$a] ?? 0) ? $b : $a;
+    }
+
     /**
      * Returns [trap_name, trap_oid] from the incoming $trap if it has a better-resolved name
      * than the existing DB row, or null if no update needed.
@@ -1391,8 +1397,8 @@ class DaemonTrapWriter
                 if ($existingId !== false && $existingId !== null && $existingId !== '') {
                     try {
                         $pdo->prepare(
-                            'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ? WHERE id = ?'
-                        )->execute([$now, (int)$existingId]);
+                            'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ? WHERE id = ?'
+                        )->execute([$now, $trap['severity'] ?? 'info', (int)$existingId]);
                         $pdo->commit();
                         return (int)$existingId;
                     } catch (\Throwable $_) {}
@@ -1409,7 +1415,7 @@ class DaemonTrapWriter
                     if ($strategy === 'first') {
                         // Oldest unacknowledged trap from same host
                         $st = $pdo->prepare(
-                            'SELECT id, trap_oid, trap_name FROM snmptrap'
+                            'SELECT id, trap_oid, trap_name, severity FROM snmptrap'
                             . ' WHERE host_address = ? AND acknowledged = 0'
                             . ' ORDER BY received_at ASC, id ASC LIMIT 1'
                         );
@@ -1417,7 +1423,7 @@ class DaemonTrapWriter
                     } elseif ($strategy !== 'resolved') {
                         // Specific OID - find most recent unacknowledged trap with that OID
                         $st = $pdo->prepare(
-                            'SELECT id, trap_oid, trap_name FROM snmptrap'
+                            'SELECT id, trap_oid, trap_name, severity FROM snmptrap'
                             . ' WHERE host_address = ? AND trap_oid = ? AND acknowledged = 0'
                             . ' ORDER BY COALESCE(last_seen_at, received_at) DESC, id DESC LIMIT 1'
                         );
@@ -1425,7 +1431,7 @@ class DaemonTrapWriter
                     } else {
                         // 'resolved' (default): prefer trap with a symbolic name, fall back to any
                         $st = $pdo->prepare(
-                            'SELECT id, trap_oid, trap_name FROM snmptrap'
+                            'SELECT id, trap_oid, trap_name, severity FROM snmptrap'
                             . ' WHERE host_address = ? AND acknowledged = 0'
                             . " AND trap_name IS NOT NULL AND trap_name != '' AND trap_name != trap_oid"
                             . ' ORDER BY COALESCE(last_seen_at, received_at) DESC, id DESC LIMIT 1'
@@ -1435,7 +1441,7 @@ class DaemonTrapWriter
                         // Fallback: any trap if none with a resolved name exists
                         if ($existingRow === null) {
                             $st = $pdo->prepare(
-                                'SELECT id, trap_oid, trap_name FROM snmptrap'
+                                'SELECT id, trap_oid, trap_name, severity FROM snmptrap'
                                 . ' WHERE host_address = ? AND acknowledged = 0'
                                 . ' ORDER BY COALESCE(last_seen_at, received_at) DESC, id DESC LIMIT 1'
                             );
@@ -1449,9 +1455,10 @@ class DaemonTrapWriter
 
                 if ($existingRow !== null) {
                     try {
-                        $nameUpdate = $this->_betterName($trap, $existingRow);
-                        $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?';
-                        $params = [$now];
+                        $nameUpdate  = $this->_betterName($trap, $existingRow);
+                        $mergedSev   = self::_maxSeverity((string)($existingRow['severity'] ?? 'info'), $trap['severity'] ?? 'info');
+                        $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ?';
+                        $params = [$now, $mergedSev];
                         if ($nameUpdate !== null) { $sql .= ', trap_name = ?, trap_oid = ?'; $params[] = $nameUpdate[0]; $params[] = $nameUpdate[1]; }
                         $sql .= ' WHERE id = ?';
                         $params[] = (int)$existingRow['id'];
@@ -1472,7 +1479,7 @@ class DaemonTrapWriter
                 $existingRow = null;
                 try {
                     $st = $pdo->prepare(
-                        "SELECT id, trap_oid, trap_name FROM snmptrap"
+                        "SELECT id, trap_oid, trap_name, severity FROM snmptrap"
                         . " WHERE host_address = ? AND acknowledged = 0"
                         . " AND {$coalesce} >= ?"
                         . ' ORDER BY id DESC LIMIT 1'
@@ -1484,8 +1491,9 @@ class DaemonTrapWriter
                 if ($existingRow !== null) {
                     try {
                         $nameUpdate = $this->_betterName($trap, $existingRow);
-                        $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?';
-                        $params = [$now];
+                        $mergedSev  = self::_maxSeverity((string)($existingRow['severity'] ?? 'info'), $trap['severity'] ?? 'info');
+                        $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ?';
+                        $params = [$now, $mergedSev];
                         if ($nameUpdate !== null) { $sql .= ', trap_name = ?, trap_oid = ?'; $params[] = $nameUpdate[0]; $params[] = $nameUpdate[1]; }
                         $sql .= ' WHERE id = ?';
                         $params[] = (int)$existingRow['id'];
