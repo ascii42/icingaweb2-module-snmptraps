@@ -393,6 +393,269 @@ class ConfigController extends Controller
             : ' ' . $this->translate('Daemon restart failed: ') . implode(' ', $out);
     }
 
+    // -------------------------------------------------------------------------
+    // Tab: Icinga Director
+    // -------------------------------------------------------------------------
+    public function directorAction(): void
+    {
+        $this->_initTabs('director');
+        $cfg = Config::module('snmptraps');
+
+        if ($this->getRequest()->isPost()) {
+            $post = $this->getRequest()->getPost();
+
+            $url      = rtrim(trim($post['director_url'] ?? ''), '/');
+            $username = trim($post['director_username'] ?? '');
+            $password = $post['director_password'] ?? '';
+            $ssl      = !empty($post['verify_ssl']) ? '1' : '0';
+
+            $cfg->setSection('director', [
+                'url'        => $url,
+                'username'   => $username,
+                'password'   => $password,
+                'verify_ssl' => $ssl,
+            ]);
+            $cfg->saveIni();
+
+            if (!empty($post['test_connection']) && $url !== '' && $username !== '') {
+                $headers = [
+                    'Authorization: Basic ' . base64_encode($username . ':' . $password),
+                    'Accept: application/json',
+                ];
+                $ctx = stream_context_create([
+                    'http' => [
+                        'method'        => 'GET',
+                        'header'        => implode("\r\n", $headers),
+                        'ignore_errors' => true,
+                        'timeout'       => 5,
+                    ],
+                    'ssl'  => [
+                        'verify_peer'      => (bool)(int)$ssl,
+                        'verify_peer_name' => (bool)(int)$ssl,
+                    ],
+                ]);
+                // hostalive is a standard command present in every Director installation;
+                // a JSON 200 or 404 both prove Director is reachable and credentials are accepted
+                $result = @file_get_contents($url . '/command?name=hostalive', false, $ctx);
+                $code   = 0;
+                foreach ($http_response_header ?? [] as $h) {
+                    if (preg_match('/^HTTP\/[\d.]+\s+(\d+)/', $h, $m)) {
+                        $code = (int)$m[1];
+                        break;
+                    }
+                }
+                if ($code === 200 || $code === 404) {
+                    Notification::success($this->translate(
+                        'Configuration saved. Director connection OK.'
+                    ));
+                } elseif ($code === 401 || $code === 403) {
+                    Notification::error($this->translate(
+                        'Configuration saved. Authentication failed — check username and password.'
+                    ));
+                } elseif ($code === 0) {
+                    Notification::error($this->translate(
+                        'Configuration saved. Could not connect to Director — check the URL and SSL setting.'
+                    ));
+                } else {
+                    Notification::error(sprintf(
+                        $this->translate('Configuration saved. Director returned HTTP %d.'),
+                        $code
+                    ));
+                }
+            } else {
+                Notification::success($this->translate('Director configuration saved.'));
+            }
+
+            $this->redirectNow(Url::fromPath('snmptraps/config/director'));
+        }
+
+        $this->view->config = $cfg;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab: Icinga2 API (passive check submission)
+    // -------------------------------------------------------------------------
+    public function icinga2apiAction(): void
+    {
+        $this->_initTabs('icinga2api');
+        $cfg = Config::module('snmptraps');
+
+        if ($this->getRequest()->isPost()) {
+            $post = $this->getRequest()->getPost();
+
+            $url      = rtrim(trim($post['icinga2_url'] ?? ''), '/');
+            $username = trim($post['icinga2_username'] ?? '');
+            $password = $post['icinga2_password'] ?? '';
+            $ssl      = !empty($post['verify_ssl']) ? '1' : '0';
+
+            $cfg->setSection('icinga2api', [
+                'url'        => $url,
+                'username'   => $username,
+                'password'   => $password,
+                'verify_ssl' => $ssl,
+            ]);
+            $cfg->saveIni();
+
+            if (!empty($post['test_connection']) && $url !== '' && $username !== '') {
+                $headers = [
+                    'Authorization: Basic ' . base64_encode($username . ':' . $password),
+                    'Accept: application/json',
+                ];
+                $ctx = stream_context_create([
+                    'http' => [
+                        'method'        => 'GET',
+                        'header'        => implode("\r\n", $headers),
+                        'ignore_errors' => true,
+                        'timeout'       => 5,
+                    ],
+                    'ssl'  => [
+                        'verify_peer'      => (bool)(int)$ssl,
+                        'verify_peer_name' => (bool)(int)$ssl,
+                    ],
+                ]);
+                $result = @file_get_contents($url . '/v1', false, $ctx);
+                $code   = 0;
+                foreach ($http_response_header ?? [] as $h) {
+                    if (preg_match('/^HTTP\/[\d.]+\s+(\d+)/', $h, $m)) {
+                        $code = (int)$m[1];
+                        break;
+                    }
+                }
+                if ($code === 200 || $code === 404) {
+                    $data = @json_decode((string)$result, true);
+                    $ver  = $data['results'][0]['version'] ?? null;
+                    Notification::success($ver
+                        ? sprintf($this->translate('Configuration saved. Icinga2 connection OK (version %s).'), $ver)
+                        : $this->translate('Configuration saved. Icinga2 API connection OK.')
+                    );
+                } elseif ($code === 401 || $code === 403) {
+                    Notification::error($this->translate(
+                        'Configuration saved. Authentication failed — check username and password.'
+                    ));
+                } elseif ($code === 0) {
+                    Notification::error($this->translate(
+                        'Configuration saved. Could not connect to Icinga2 API — check URL and SSL setting.'
+                    ));
+                } else {
+                    Notification::error(sprintf(
+                        $this->translate('Configuration saved. Icinga2 API returned HTTP %d.'),
+                        $code
+                    ));
+                }
+            } else {
+                Notification::success($this->translate('Icinga2 API configuration saved.'));
+            }
+
+            $this->redirectNow(Url::fromPath('snmptraps/config/icinga2api'));
+        }
+
+        $this->view->config = $cfg;
+    }
+
+    public function notificationsAction(): void
+    {
+        $this->_initTabs('notifications');
+        $cfg = Config::module('snmptraps');
+
+        if ($this->getRequest()->isPost()) {
+            $post = $this->getRequest()->getPost();
+
+            $url      = rtrim(trim($post['notif_url'] ?? ''), '/');
+            $isUnix   = str_starts_with($url, 'unix://');
+            $username = $isUnix ? '' : trim($post['notif_username'] ?? '');
+            $password = $isUnix ? '' : ($post['notif_password'] ?? '');
+            $ssl      = $isUnix ? '0' : (!empty($post['verify_ssl']) ? '1' : '0');
+
+            $section = ['url' => $url];
+            if (!$isUnix) {
+                $section['username']   = $username;
+                $section['password']   = $password;
+                $section['verify_ssl'] = $ssl;
+            }
+            $cfg->setSection('notifications', $section);
+            $cfg->saveIni();
+
+            if (!empty($post['test_connection']) && $url !== '') {
+                $body = json_encode([
+                    'name'     => 'snmptraps-test',
+                    'tags'     => ['snmptrap_rule_id' => 'test'],
+                    'severity' => 'ok',
+                    'summary'  => 'Connection test from SNMP Traps module',
+                    'incident' => true,
+                    'close'    => true,
+                ]);
+
+                if ($isUnix) {
+                    $socketPath = substr($url, 7);
+                    $ch = curl_init();
+                    curl_setopt_array($ch, [
+                        CURLOPT_URL              => 'http://localhost/v1/process-event',
+                        CURLOPT_UNIX_SOCKET_PATH => $socketPath,
+                        CURLOPT_POST             => true,
+                        CURLOPT_POSTFIELDS       => $body,
+                        CURLOPT_HTTPHEADER       => ['Content-Type: application/json'],
+                        CURLOPT_RETURNTRANSFER   => true,
+                        CURLOPT_TIMEOUT          => 5,
+                    ]);
+                    curl_exec($ch);
+                    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    curl_close($ch);
+                } else {
+                    $ctx = stream_context_create([
+                        'http' => [
+                            'method'        => 'POST',
+                            'header'        => implode("\r\n", [
+                                'Authorization: Basic ' . base64_encode($username . ':' . $password),
+                                'Content-Type: application/json',
+                                'Content-Length: ' . strlen($body),
+                            ]),
+                            'content'       => $body,
+                            'ignore_errors' => true,
+                            'timeout'       => 5,
+                        ],
+                        'ssl'  => [
+                            'verify_peer'      => (bool)(int)$ssl,
+                            'verify_peer_name' => (bool)(int)$ssl,
+                        ],
+                    ]);
+                    @file_get_contents($url . '/v1/process-event', false, $ctx);
+                    $code = 0;
+                    foreach ($http_response_header ?? [] as $h) {
+                        if (preg_match('/^HTTP\/[\d.]+\s+(\d+)/', $h, $m)) {
+                            $code = (int)$m[1];
+                            break;
+                        }
+                    }
+                }
+
+                if ($code === 204) {
+                    Notification::success($this->translate(
+                        'Configuration saved. Connected to Icinga Notifications successfully.'
+                    ));
+                } elseif ($code === 401 || $code === 403) {
+                    Notification::error($this->translate(
+                        'Configuration saved. Authentication failed — check username and password.'
+                    ));
+                } elseif ($code === 0) {
+                    Notification::error($this->translate(
+                        'Configuration saved. Could not connect — check URL or socket path.'
+                    ));
+                } else {
+                    Notification::error(sprintf(
+                        $this->translate('Configuration saved. Icinga Notifications returned HTTP %d.'),
+                        $code
+                    ));
+                }
+            } else {
+                Notification::success($this->translate('Icinga Notifications configuration saved.'));
+            }
+
+            $this->redirectNow(Url::fromPath('snmptraps/config/notifications'));
+        }
+
+        $this->view->config = $cfg;
+    }
+
     private function _initTabs(string $active): void
     {
         $this->view->tabs = $this->getTabs()
@@ -411,6 +674,18 @@ class ConfigController extends Controller
             ->add('satellite', [
                 'label' => $this->translate('Satellites'),
                 'url'   => Url::fromPath('snmptraps/config/satellite'),
+            ])
+            ->add('icinga2api', [
+                'label' => $this->translate('Icinga2 API'),
+                'url'   => Url::fromPath('snmptraps/config/icinga2api'),
+            ])
+            ->add('director', [
+                'label' => $this->translate('Director'),
+                'url'   => Url::fromPath('snmptraps/config/director'),
+            ])
+            ->add('notifications', [
+                'label' => $this->translate('Notifications'),
+                'url'   => Url::fromPath('snmptraps/config/notifications'),
             ])
             ->activate($active);
     }

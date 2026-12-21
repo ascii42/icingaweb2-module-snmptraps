@@ -175,3 +175,22 @@ ALTER TABLE snmptrap
 -- Migration: satellite column on snmptrap
 ALTER TABLE snmptrap
   ADD COLUMN IF NOT EXISTS satellite VARCHAR(64) DEFAULT NULL;
+
+-- Migration: match_mode on snmptrap_filter (existing installations)
+ALTER TABLE snmptrap_filter
+  ADD COLUMN IF NOT EXISTS match_mode VARCHAR(3) NOT NULL DEFAULT 'all';
+
+-- Migration: coherent event correlation — recovery trap auto-acknowledges problem traps
+ALTER TABLE snmptrap_oid_override
+  ADD COLUMN IF NOT EXISTS resolves_oid    VARCHAR(255) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS resolve_varbind VARCHAR(255) DEFAULT NULL;
+
+-- Migration: daemon-driven passive checks per monitor rule
+ALTER TABLE snmptrap_monitor
+  ADD COLUMN IF NOT EXISTS passive_enabled      SMALLINT      NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS passive_service      VARCHAR(255)  NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS passive_output_mode  VARCHAR(20)   NOT NULL DEFAULT 'summary',
+  ADD COLUMN IF NOT EXISTS passive_max_lines    SMALLINT      NOT NULL DEFAULT 10;
+
+ALTER TABLE snmptrap_monitor
+  ADD COLUMN IF NOT EXISTS notif_enabled SMALLINT NOT NULL DEFAULT 0;

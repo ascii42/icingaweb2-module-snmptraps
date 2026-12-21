@@ -23,6 +23,21 @@ declare(strict_types=1);
 set_time_limit(0);
 ini_set('memory_limit', '64M');
 
+// Use system local timezone for log timestamps (not UTC from php.ini).
+// DB timestamps still use gmdate() / UTC SQL functions internally.
+(static function(): void {
+    $tz = trim((string)@file_get_contents('/etc/timezone'));
+    if ($tz === '') {
+        $link = @readlink('/etc/localtime');
+        if ($link !== false && preg_match('#zoneinfo/(.+)$#', $link, $m)) {
+            $tz = $m[1];
+        }
+    }
+    if ($tz !== '') {
+        try { date_default_timezone_set($tz); } catch (\Throwable $e) {}
+    }
+})();
+
 foreach (['sockets', 'pdo'] as $ext) {
     if (!extension_loaded($ext)) {
         fwrite(STDERR, "Required PHP extension not loaded: ext-{$ext}\n");
@@ -796,6 +811,12 @@ function load_config(string $path): array
             foreach ($modIni['redis'] ?? [] as $k => $v) {
                 $cfg['redis'][(string)$k] = (string)$v;
             }
+            foreach ($modIni['icinga2api'] ?? [] as $k => $v) {
+                $cfg['icinga2api'][(string)$k] = (string)$v;
+            }
+            foreach ($modIni['notifications'] ?? [] as $k => $v) {
+                $cfg['notifications'][(string)$k] = (string)$v;
+            }
             // SNMPv3 users
             foreach ($modIni['snmpv3_users'] ?? [] as $username => $spec) {
                 $cfg['snmpv3'][(string)$username] = (string)$spec;
@@ -894,7 +915,7 @@ function daemon_log(string $level, string $msg): void
     if (($levels[$level] ?? 1) < ($levels[$logLevel] ?? 1)) {
         return;
     }
-    $line = gmdate('Y-m-d H:i:s') . " {$level} {$msg}" . PHP_EOL;
+    $line = date('Y-m-d H:i:s') . " {$level} {$msg}" . PHP_EOL;
     if ($logForeground) {
         echo $line;
     } elseif ($logFh) {
@@ -1273,20 +1294,29 @@ class DaemonOidResolver
         '1.3.6.1.2.1.88.2.0.3'  => 'mteTriggerFalling',
     ];
 
-    public function __construct(DaemonDB $db)
+    private int $reloadInterval = 10;
+
+    public function __construct(DaemonDB $db, int $reloadInterval = 10)
     {
-        $this->db = $db;
+        $this->db             = $db;
+        $this->reloadInterval = $reloadInterval;
+    }
+
+    public function forceReload(): void
+    {
+        $this->lastReload = 0.0;
     }
 
     private function reloadIfStale(): void
     {
-        if (microtime(true) - $this->lastReload < 300.0) {
+        if (microtime(true) - $this->lastReload < (float)$this->reloadInterval) {
             return;
         }
         try {
             $overrides = [];
             foreach ($this->db->fetchAll(
-                'SELECT oid, display_name, severity, severity_rules, message_template FROM snmptrap_oid_override'
+                'SELECT oid, display_name, severity, severity_rules, message_template,'
+                . ' resolves_oid, resolve_varbind FROM snmptrap_oid_override'
             ) as $row) {
                 if ($row['severity_rules'] !== null) {
                     $decoded = @json_decode((string)$row['severity_rules'], true);
@@ -1328,6 +1358,31 @@ class DaemonOidResolver
         }
         return [$oid, null, null, null];
     }
+
+    /**
+     * Returns ['resolves_oid' => string, 'resolve_varbind' => string|null] when this OID is
+     * configured to auto-acknowledge a problem trap upon arrival, or null if not configured.
+     */
+    public function resolvesTrap(string $oid): ?array
+    {
+        $this->reloadIfStale();
+        foreach ([$oid, str_ends_with($oid, '.0') ? substr($oid, 0, -2) : null] as $lookup) {
+            if ($lookup === null) continue;
+            if (isset($this->overrides[$lookup])) {
+                $e = $this->overrides[$lookup];
+                if (!empty($e['resolves_oid'])) {
+                    return [
+                        'resolves_oid'    => (string)$e['resolves_oid'],
+                        'resolve_varbind' => $e['resolve_varbind'] ?: null,
+                    ];
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    public function getDb(): DaemonDB { return $this->db; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,6 +1399,11 @@ class DaemonTrapWriter
         $this->db              = $db;
         $this->dedupEnabled    = $dedupEnabled;
         $this->autoMergeWindow = $autoMergeWindow;
+    }
+
+    public function db(): DaemonDB
+    {
+        return $this->db;
     }
 
     private static function _maxSeverity(string $a, string $b): string
@@ -1373,6 +1433,91 @@ class DaemonTrapWriter
         return null;
     }
 
+    /**
+     * Auto-acknowledge problem traps that are resolved by the given recovery trap.
+     * resolveInfo: ['resolves_oid' => string, 'resolve_varbind' => string|null]
+     * Returns count of traps acknowledged.
+     */
+    public function autoResolve(array $trap, array $resolveInfo): int
+    {
+        $resolvesOid    = $resolveInfo['resolves_oid'];
+        $resolveVarbind = $resolveInfo['resolve_varbind'];
+        $host           = $trap['host_address'] ?? '';
+        $now            = date('Y-m-d H:i:s');
+
+        try {
+            $pdo = $this->db->connection();
+
+            // Parse comma-separated varbind keys
+            $vbKeys = $resolveVarbind
+                ? array_values(array_filter(array_map('trim', explode(',', $resolveVarbind))))
+                : [];
+
+            if (!empty($vbKeys)) {
+                // Find the value for each required varbind in the recovery trap
+                $matchValues = [];
+                foreach ($vbKeys as $vbKey) {
+                    $found = null;
+                    foreach ($trap['varbinds'] ?? [] as $vb) {
+                        if ($vb['oid'] === $vbKey
+                            || (isset($vb['oid_name']) && $vb['oid_name'] === $vbKey)) {
+                            $found = (string)$vb['value'];
+                            break;
+                        }
+                    }
+                    if ($found === null) {
+                        return 0; // Required varbind absent in recovery trap
+                    }
+                    $matchValues[$vbKey] = $found;
+                }
+
+                // Build query: base conditions + one EXISTS subquery per varbind (AND logic)
+                $existsClauses = [];
+                $params = [$host, $resolvesOid, $resolvesOid];
+                foreach ($matchValues as $vbKey => $matchValue) {
+                    $existsClauses[] = 'EXISTS (SELECT 1 FROM snmptrap_varbind v'
+                        . ' WHERE v.trap_id = s.id'
+                        . '   AND (v.oid = ? OR v.oid_name = ?)'
+                        . '   AND v.value = ?)';
+                    array_push($params, $vbKey, $vbKey, $matchValue);
+                }
+
+                $st = $pdo->prepare(
+                    'SELECT s.id FROM snmptrap s'
+                    . ' WHERE s.host_address = ?'
+                    . '   AND (s.trap_oid = ? OR s.trap_name = ?)'
+                    . '   AND s.acknowledged = 0'
+                    . '   AND ' . implode(' AND ', $existsClauses)
+                );
+                $st->execute($params);
+            } else {
+                $st = $pdo->prepare(
+                    'SELECT id FROM snmptrap'
+                    . ' WHERE host_address = ?'
+                    . '   AND (trap_oid = ? OR trap_name = ?)'
+                    . '   AND acknowledged = 0'
+                );
+                $st->execute([$host, $resolvesOid, $resolvesOid]);
+            }
+
+            $ids = $st->fetchAll(\PDO::FETCH_COLUMN);
+            if (empty($ids)) {
+                return 0;
+            }
+
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            $pdo->prepare(
+                "UPDATE snmptrap SET acknowledged = 1, acknowledged_by = 'auto-resolve',"
+                . " acknowledged_at = ? WHERE id IN ({$placeholders})"
+            )->execute(array_merge([$now], $ids));
+
+            return count($ids);
+        } catch (\Throwable $e) {
+            daemon_log('WARNING', 'Auto-resolve failed: ' . $e->getMessage());
+            return 0;
+        }
+    }
+
     public function write(array $trap): ?int
     {
         try {
@@ -1385,22 +1530,34 @@ class DaemonTrapWriter
 
             // Deduplication: bump existing unacknowledged trap with same host+OID fingerprint
             if ($this->dedupEnabled) {
-                $existingId = false;
+                $existingRow = false;
                 try {
                     $st = $pdo->prepare(
-                        'SELECT id FROM snmptrap WHERE fingerprint = ? AND acknowledged = 0 ORDER BY id DESC LIMIT 1'
+                        'SELECT id, severity FROM snmptrap WHERE fingerprint = ? AND acknowledged = 0 ORDER BY id DESC LIMIT 1'
                     );
                     $st->execute([$fp]);
-                    $existingId = $st->fetchColumn();
+                    $existingRow = $st->fetch(\PDO::FETCH_ASSOC);
                 } catch (\Throwable $_) {}
 
-                if ($existingId !== false && $existingId !== null && $existingId !== '') {
+                if ($existingRow) {
                     try {
-                        $pdo->prepare(
-                            'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ? WHERE id = ?'
-                        )->execute([$now, $trap['severity'] ?? 'info', (int)$existingId]);
+                        $mergedSev = self::_maxSeverity(
+                            (string)($existingRow['severity'] ?? 'info'),
+                            $trap['severity'] ?? 'info'
+                        );
+                        $tName = (string)($trap['trap_name'] ?? '');
+                        $tOid  = (string)($trap['trap_oid']  ?? '');
+                        $dedupSql    = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ?';
+                        $dedupParams = [$now, $mergedSev];
+                        if ($tName !== '' && $tName !== $tOid && !empty($trap['message'])) {
+                            $dedupSql    .= ', message = ?';
+                            $dedupParams[] = $trap['message'];
+                        }
+                        $dedupSql    .= ' WHERE id = ?';
+                        $dedupParams[] = (int)$existingRow['id'];
+                        $pdo->prepare($dedupSql)->execute($dedupParams);
                         $pdo->commit();
-                        return (int)$existingId;
+                        return (int)$existingRow['id'];
                     } catch (\Throwable $_) {}
                 }
             }
@@ -1457,9 +1614,12 @@ class DaemonTrapWriter
                     try {
                         $nameUpdate  = $this->_betterName($trap, $existingRow);
                         $mergedSev   = self::_maxSeverity((string)($existingRow['severity'] ?? 'info'), $trap['severity'] ?? 'info');
+                        $tName = (string)($trap['trap_name'] ?? '');
+                        $tOid  = (string)($trap['trap_oid']  ?? '');
                         $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ?';
                         $params = [$now, $mergedSev];
                         if ($nameUpdate !== null) { $sql .= ', trap_name = ?, trap_oid = ?'; $params[] = $nameUpdate[0]; $params[] = $nameUpdate[1]; }
+                        if ($tName !== '' && $tName !== $tOid && !empty($trap['message'])) { $sql .= ', message = ?'; $params[] = $trap['message']; }
                         $sql .= ' WHERE id = ?';
                         $params[] = (int)$existingRow['id'];
                         $pdo->prepare($sql)->execute($params);
@@ -1492,9 +1652,12 @@ class DaemonTrapWriter
                     try {
                         $nameUpdate = $this->_betterName($trap, $existingRow);
                         $mergedSev  = self::_maxSeverity((string)($existingRow['severity'] ?? 'info'), $trap['severity'] ?? 'info');
+                        $tName = (string)($trap['trap_name'] ?? '');
+                        $tOid  = (string)($trap['trap_oid']  ?? '');
                         $sql = 'UPDATE snmptrap SET event_count = event_count + 1, last_seen_at = ?, severity = ?';
                         $params = [$now, $mergedSev];
                         if ($nameUpdate !== null) { $sql .= ', trap_name = ?, trap_oid = ?'; $params[] = $nameUpdate[0]; $params[] = $nameUpdate[1]; }
+                        if ($tName !== '' && $tName !== $tOid && !empty($trap['message'])) { $sql .= ', message = ?'; $params[] = $trap['message']; }
                         $sql .= ' WHERE id = ?';
                         $params[] = (int)$existingRow['id'];
                         $pdo->prepare($sql)->execute($params);
@@ -1823,6 +1986,497 @@ class SpoolManager
 }
 
 // ---------------------------------------------------------------------------
+// Icinga2 passive check submission
+// ---------------------------------------------------------------------------
+class Icinga2PassiveApi
+{
+    private array  $cfg;
+    private bool   $enabled;
+    private array  $hostCache = [];
+
+    public function __construct(array $cfg)
+    {
+        $this->cfg     = $cfg;
+        $this->enabled = !empty($cfg['url']) && !empty($cfg['username']);
+    }
+
+    public function isEnabled(): bool
+    {
+        return $this->enabled;
+    }
+
+    /**
+     * Query Icinga2 API for the host object name that has $ip as host.address.
+     * Returns the display name on success, null if not found or on error.
+     * Results are cached in memory for the daemon lifetime.
+     */
+    public function discoverHostName(string $ip): ?string
+    {
+        if (array_key_exists($ip, $this->hostCache)) {
+            return $this->hostCache[$ip];
+        }
+        $filter = 'host.address==' . json_encode($ip);
+        $result = $this->_request('GET',
+            '/v1/objects/hosts?filter=' . rawurlencode($filter) . '&attrs=name', null);
+        if ($result !== null) {
+            $data = @json_decode($result, true);
+            if (isset($data['results'][0]['name'])) {
+                $this->hostCache[$ip] = (string)$data['results'][0]['name'];
+                return $this->hostCache[$ip];
+            }
+        }
+        $this->hostCache[$ip] = null;
+        return null;
+    }
+
+    /**
+     * Submit a passive check result to Icinga2.
+     * Returns true on HTTP 200, false otherwise.
+     */
+    public function submit(string $hostName, string $service, int $exitCode, string $output): bool
+    {
+        $filter = 'host.name==' . json_encode($hostName)
+            . ' && service.name==' . json_encode($service);
+        $body = [
+            'type'          => 'Service',
+            'filter'        => $filter,
+            'exit_status'   => $exitCode,
+            'plugin_output' => $output,
+            'check_source'  => 'snmptraps-daemon',
+        ];
+        $result = $this->_request('POST', '/v1/actions/process-check-result', $body);
+        if ($result === null) {
+            return false;
+        }
+        $data = @json_decode($result, true);
+        return isset($data['results'][0]['code']) && (int)$data['results'][0]['code'] === 200;
+    }
+
+    /**
+     * Run the monitor-rule check logic and return [exitCode, outputText].
+     * Output format is controlled by passive_output_mode:
+     *   summary  — count-based one-liner (default)
+     *   detailed — individual trap messages sorted by severity (like active check)
+     *   last     — most recently received trap only
+     */
+    public function evalRule(array $rule, \PDO $pdo): array
+    {
+        static $sevOrder = [
+            'debug' => 0, 'info' => 1, 'notice' => 2,
+            'warning' => 3, 'error' => 4,
+            'critical' => 5, 'alert' => 6, 'emergency' => 7, 'unknown' => 8,
+        ];
+        static $sevLabel = [
+            'debug' => 'OK', 'info' => 'OK', 'notice' => 'OK',
+            'warning' => 'WARNING', 'error' => 'CRITICAL',
+            'critical' => 'CRITICAL', 'alert' => 'CRITICAL', 'emergency' => 'CRITICAL',
+            'unknown' => 'UNKNOWN',
+        ];
+        static $sevCode = [
+            'debug' => 0, 'info' => 0, 'notice' => 0,
+            'warning' => 1, 'error' => 2,
+            'critical' => 2, 'alert' => 2, 'emergency' => 2,
+            'unknown' => 3,
+        ];
+
+        $outputMode    = $rule['passive_output_mode'] ?? 'summary';
+        $patterns      = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
+        $trapOidFilter = $rule['trap_oid_filter'] ?: null;
+        $minSeverity   = $rule['min_severity'] ?? 'info';
+        $lookbackHours = (int)($rule['lookback_hours'] ?? 2);
+        $onlyUnacked   = (bool)(int)($rule['only_unacked'] ?? 1);
+        $ruleName      = $rule['name'];
+        $maxShow       = max(1, (int)($rule['passive_max_lines'] ?? 10));
+
+        $minSevNum = $sevOrder[$minSeverity] ?? 1;
+        $since     = gmdate('Y-m-d H:i:s', time() - $lookbackHours * 3600);
+
+        $orderBy = ($outputMode === 'last') ? ' ORDER BY received_at DESC' : '';
+        $sql    = 'SELECT host_address, host_name, trap_oid, trap_name, severity, message, received_at'
+                . ' FROM snmptrap WHERE received_at >= ?' . $orderBy;
+        $params = [$since];
+        if ($onlyUnacked) {
+            $sql .= ($orderBy ? '' : '') . ' AND acknowledged = 0';
+            // rebuild with correct clause order
+            $sql = 'SELECT host_address, host_name, trap_oid, trap_name, severity, message, received_at'
+                 . ' FROM snmptrap WHERE received_at >= ? AND acknowledged = 0' . $orderBy;
+        }
+
+        try {
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            $allTraps = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        } catch (\Throwable $e) {
+            return [3, "[UNKNOWN] DB error: " . $e->getMessage()];
+        }
+
+        $counts       = array_fill_keys(array_keys($sevOrder), 0);
+        $matched      = 0;
+        $matchedTraps = [];
+
+        foreach ($allTraps as $trap) {
+            $trapSevNum = $sevOrder[$trap['severity']] ?? 1;
+            if ($trapSevNum < $minSevNum) {
+                continue;
+            }
+            if ($trapOidFilter !== null
+                && strncmp($trap['trap_oid'] ?? '', $trapOidFilter, strlen($trapOidFilter)) !== 0) {
+                continue;
+            }
+            $hostAddr = $trap['host_address'] ?? '';
+            $hostName = $trap['host_name']    ?? '';
+            $match    = false;
+            foreach ($patterns as $pat) {
+                if (host_matches_pattern($hostAddr, $pat)
+                    || ($hostName !== '' && host_matches_pattern($hostName, $pat))) {
+                    $match = true;
+                    break;
+                }
+            }
+            if (!$match) {
+                continue;
+            }
+            $matched++;
+            $sev = $trap['severity'] ?? 'info';
+            if (array_key_exists($sev, $counts)) {
+                $counts[$sev]++;
+            } else {
+                $counts['unknown']++;
+            }
+            $matchedTraps[] = [
+                'sev'    => $sev,
+                'sevNum' => $trapSevNum,
+                'name'   => $trap['trap_name'] ?? '',
+                'msg'    => $trap['message']   ?? $trap['trap_name'] ?? '',
+                'time'   => substr($trap['received_at'] ?? '', 0, 19),
+                'host'   => $hostAddr,
+            ];
+        }
+
+        $window    = "last {$lookbackHours}h" . ($onlyUnacked ? ', unacked' : '');
+        $critCount = $counts['critical'] + $counts['alert'] + $counts['emergency'] + $counts['error'];
+        $warnCount = $counts['warning'];
+        $unknCount = $counts['unknown'];
+
+        // Determine overall exit code
+        if ($critCount > 0)      { $exitCode = 2; }
+        elseif ($warnCount > 0)  { $exitCode = 1; }
+        elseif ($unknCount > 0)  { $exitCode = 3; }
+        else                     { $exitCode = 0; }
+
+        // ---- last-trap-only mode ----
+        if ($outputMode === 'last') {
+            if (empty($matchedTraps)) {
+                return [0, "[OK] No Traps found ({$window})"];
+            }
+            // already ordered by received_at DESC from the query
+            $t   = $matchedTraps[0];
+            $lbl = $sevLabel[$t['sev']] ?? 'UNKNOWN';
+            return [$sevCode[$t['sev']] ?? 3,
+                $this->_formatTrapLine($lbl, $t['msg'] ?: $t['name'], $t['time'])];
+        }
+
+        // ---- detailed mode ----
+        if ($outputMode === 'detailed') {
+            if (empty($matchedTraps)) {
+                return [0, "[OK] No Traps found ({$window})"];
+            }
+            usort($matchedTraps, fn($a, $b) => $b['sevNum'] <=> $a['sevNum']);
+            $lines = [];
+            foreach (array_slice($matchedTraps, 0, $maxShow) as $t) {
+                $lbl     = $sevLabel[$t['sev']] ?? 'UNKNOWN';
+                $lines[] = $this->_formatTrapLine($lbl, $t['msg'] ?: $t['name'], $t['time']);
+            }
+            if (count($matchedTraps) > $maxShow) {
+                $lines[] = '... and ' . (count($matchedTraps) - $maxShow) . ' more trap(s)';
+            }
+            return [$exitCode, implode("\n", $lines)];
+        }
+
+        // ---- summary mode (default) — no perfdata for passive ----
+        if ($critCount > 0) {
+            return [2, "[CRITICAL] \"{$ruleName}\": {$critCount} critical trap(s) ({$window})"];
+        }
+        if ($warnCount > 0) {
+            return [1, "[WARNING] \"{$ruleName}\": {$warnCount} warning trap(s) ({$window})"];
+        }
+        if ($unknCount > 0) {
+            return [3, "[UNKNOWN] \"{$ruleName}\": {$unknCount} unknown trap(s) ({$window})"];
+        }
+        if ($matched > 0) {
+            return [0, "[OK] \"{$ruleName}\": {$matched} info trap(s) ({$window})"];
+        }
+        return [0, "[OK] No Traps found ({$window})"];
+    }
+
+    /**
+     * Format one trap for plugin_output: [STATUS] first_msg_line (Received: ts)\ndetail_lines
+     * Collapses double blank lines; puts (Received: ...) at end of first line.
+     */
+    private function _formatTrapLine(string $label, string $msg, string $ts): string
+    {
+        $msg   = rtrim(preg_replace('/[ \t]*\n[ \t]*\n[ \t]*/u', "\n", $msg ?: '(no message)'));
+        $lines = explode("\n", $msg);
+        $first = rtrim(array_shift($lines));
+        $time  = $ts !== '' ? " (Received: {$ts})" : '';
+        $out   = "[{$label}] {$first}{$time}";
+        foreach ($lines as $l) {
+            $l = rtrim($l);
+            if ($l !== '') {
+                $out .= "\n{$l}";
+            }
+        }
+        return $out;
+    }
+
+    private function _request(string $method, string $path, ?array $body): ?string
+    {
+        $url      = rtrim($this->cfg['url'], '/') . $path;
+        $user     = $this->cfg['username'] ?? '';
+        $pass     = $this->cfg['password'] ?? '';
+        $ssl      = (bool)(int)($this->cfg['verify_ssl'] ?? 0);
+        $jsonBody = $body !== null ? json_encode($body) : null;
+
+        $headers = [
+            'Authorization: Basic ' . base64_encode("{$user}:{$pass}"),
+            'Accept: application/json',
+        ];
+        if ($jsonBody !== null) {
+            $headers[] = 'Content-Type: application/json';
+            $headers[] = 'Content-Length: ' . strlen($jsonBody);
+        }
+
+        $ctx = stream_context_create([
+            'http' => [
+                'method'        => $method,
+                'header'        => implode("\r\n", $headers),
+                'content'       => $jsonBody,
+                'ignore_errors' => true,
+                'timeout'       => 5,
+            ],
+            'ssl' => [
+                'verify_peer'      => $ssl,
+                'verify_peer_name' => $ssl,
+            ],
+        ]);
+
+        $result = @file_get_contents($url, false, $ctx);
+        return $result !== false ? $result : null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icinga Notifications incident submission
+// ---------------------------------------------------------------------------
+class IcingaNotificationsApi
+{
+    private array  $cfg;
+    private bool   $enabled;
+    private bool   $isUnixSocket;
+    private string $socketPath = '';
+
+    public function __construct(array $cfg)
+    {
+        $this->cfg = $cfg;
+        $url = $cfg['url'] ?? '';
+
+        if (str_starts_with($url, 'unix://')) {
+            // unix:///run/icinga-notifications/api.sock — OS-user auth, no password
+            $this->isUnixSocket = true;
+            $this->socketPath   = substr($url, 7); // strip "unix://"
+            $this->enabled      = $this->socketPath !== '';
+        } else {
+            // http(s)://host:port — Basic Auth
+            $this->isUnixSocket = false;
+            $this->enabled      = $url !== '' && isset($cfg['username']) && $cfg['username'] !== '';
+        }
+    }
+
+    public function isEnabled(): bool { return $this->enabled; }
+
+    /**
+     * Evaluate a notif-enabled rule and push the current state as an incident
+     * to the Icinga Notifications daemon.
+     *
+     * @param array  $rule     Full snmptrap_monitor row
+     * @param \PDO   $pdo
+     * @return bool  true on HTTP 204
+     */
+    public function pushRule(array $rule, \PDO $pdo): bool
+    {
+        if (!$this->enabled) return false;
+
+        $severityOrder = [
+            'debug' => 0, 'info' => 1, 'notice' => 2,
+            'warning' => 3, 'error' => 4,
+            'critical' => 5, 'alert' => 6, 'emergency' => 7,
+            'unknown' => 8,
+        ];
+
+        $ruleName      = $rule['name'];
+        $ruleId        = (int)$rule['id'];
+        $lookback      = (int)($rule['lookback_hours'] ?? 2);
+        $onlyUnacked   = (bool)(int)($rule['only_unacked'] ?? 1);
+        $minSeverity   = $rule['min_severity'] ?? 'info';
+        $minSevNum     = $severityOrder[$minSeverity] ?? 1;
+        $trapOidFilter = $rule['trap_oid_filter'] ?: null;
+        $patterns      = is_string($rule['host_patterns'])
+            ? (json_decode($rule['host_patterns'], true) ?? [])
+            : (array)$rule['host_patterns'];
+        $window        = "last {$lookback}h" . ($onlyUnacked ? ', unacked' : '');
+
+        $since = date('Y-m-d H:i:s', time() - $lookback * 3600);
+        $sql   = 'SELECT severity, trap_name, message, host_address, host_name, received_at'
+               . ' FROM snmptrap WHERE received_at >= ?';
+        $params = [$since];
+        if ($onlyUnacked) $sql .= ' AND acknowledged = 0';
+        $sql .= ' ORDER BY received_at DESC';
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        $allTraps = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+
+        $counts  = array_fill_keys(['emergency','alert','critical','error','warning','unknown','notice','info','debug'], 0);
+        $matched = [];
+
+        foreach ($allTraps as $t) {
+            $sev    = $t['severity'] ?? 'info';
+            $sevNum = $severityOrder[$sev] ?? 1;
+            if ($sevNum < $minSevNum) continue;
+            if ($trapOidFilter !== null
+                && strncmp($t['trap_oid'] ?? '', $trapOidFilter, strlen($trapOidFilter)) !== 0) continue;
+
+            $ip   = $t['host_address'] ?? '';
+            $name = $t['host_name']    ?? '';
+            $hit  = false;
+            foreach ($patterns as $p) {
+                if (host_matches_pattern($p, $ip) || ($name && host_matches_pattern($p, $name))) {
+                    $hit = true; break;
+                }
+            }
+            if (!$hit) continue;
+
+            $counts[$sev] = ($counts[$sev] ?? 0) + 1;
+            $matched[]    = $t;
+        }
+
+        $critCount = $counts['critical'] + $counts['alert'] + $counts['emergency'] + $counts['error'];
+        $warnCount = $counts['warning'];
+        $unknCount = $counts['unknown'];
+        $total     = count($matched);
+
+        if ($critCount > 0) {
+            $severity = 'critical';
+            $summary  = "[CRITICAL] \"{$ruleName}\": {$critCount} critical trap(s) ({$window})";
+        } elseif ($warnCount > 0) {
+            $severity = 'warning';
+            $summary  = "[WARNING] \"{$ruleName}\": {$warnCount} warning trap(s) ({$window})";
+        } elseif ($unknCount > 0) {
+            $severity = 'error';
+            $summary  = "[UNKNOWN] \"{$ruleName}\": {$unknCount} unknown trap(s) ({$window})";
+        } elseif ($total > 0) {
+            $severity = 'ok';
+            $summary  = "[OK] \"{$ruleName}\": {$total} info trap(s) ({$window})";
+        } else {
+            $severity = 'ok';
+            $summary  = "[OK] \"{$ruleName}\": no traps ({$window})";
+        }
+
+        // Build detailed message lines (most recent first, up to 10)
+        $lines = [];
+        foreach (array_slice($matched, 0, 10) as $t) {
+            $sev  = strtoupper($t['severity'] ?? 'INFO');
+            $msg  = rtrim($t['message'] ?? $t['trap_name'] ?? '(no message)');
+            $msg  = rtrim(preg_replace('/[ \t]*\n[ \t]*\n[ \t]*/u', "\n", $msg));
+            $ts   = substr($t['received_at'] ?? '', 0, 19);
+            $firstLine = strtok($msg, "\n");
+            $rest      = substr($msg, strlen($firstLine));
+            $line      = "[{$sev}] {$firstLine}" . ($ts !== '' ? " (Received: {$ts})" : '');
+            if ($rest !== '') $line .= "\n" . ltrim($rest, "\n");
+            $lines[] = $line;
+        }
+        $message = implode("\n", $lines);
+
+        $isOk  = ($severity === 'ok');
+        $event = [
+            'name'     => "SNMP Traps — {$ruleName}",
+            'tags'     => ['snmptrap_rule_id' => (string)$ruleId],
+            'severity' => $severity,
+            'summary'  => $summary,
+            'incident' => true,
+        ];
+        if ($message !== '') {
+            $event['message'] = $message;
+        }
+        if ($isOk) {
+            $event['close'] = true;
+        }
+
+        $json = json_encode($event, JSON_UNESCAPED_UNICODE);
+        $code = $this->isUnixSocket
+            ? $this->postViaSocket($json)
+            : $this->postViaTcp($json);
+
+        if ($code === 204) {
+            daemon_log('DEBUG', "notifications: pushed rule \"{$ruleName}\" severity={$severity}");
+            return true;
+        }
+        daemon_log('WARNING', "notifications: push failed for rule \"{$ruleName}\" HTTP {$code}");
+        return false;
+    }
+
+    private function postViaTcp(string $json): int
+    {
+        $url  = rtrim($this->cfg['url'], '/') . '/v1/process-event';
+        $user = $this->cfg['username'];
+        $pass = $this->cfg['password'] ?? '';
+        $ssl  = (bool)(int)($this->cfg['verify_ssl'] ?? '0');
+
+        $ctx = stream_context_create([
+            'http' => [
+                'method'        => 'POST',
+                'header'        => implode("\r\n", [
+                    'Authorization: Basic ' . base64_encode($user . ':' . $pass),
+                    'Content-Type: application/json',
+                    'Content-Length: ' . strlen($json),
+                ]),
+                'content'       => $json,
+                'ignore_errors' => true,
+                'timeout'       => 5,
+            ],
+            'ssl'  => [
+                'verify_peer'      => $ssl,
+                'verify_peer_name' => $ssl,
+            ],
+        ]);
+
+        @file_get_contents($url, false, $ctx);
+        foreach ($http_response_header ?? [] as $h) {
+            if (preg_match('/^HTTP\/[\d.]+\s+(\d+)/', $h, $m)) return (int)$m[1];
+        }
+        return 0;
+    }
+
+    private function postViaSocket(string $json): int
+    {
+        $ch = curl_init();
+        curl_setopt_array($ch, [
+            CURLOPT_URL            => 'http://localhost/v1/process-event',
+            CURLOPT_UNIX_SOCKET_PATH => $this->socketPath,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $json,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT        => 5,
+        ]);
+        curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        return $code;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Trap processor - resolve → filter → render → write
 // ---------------------------------------------------------------------------
 function render_message(array $trap, ?string $template): string
@@ -1985,12 +2639,103 @@ function evaluate_severity_rules(array $rules, array $varbinds): ?string
     return null;
 }
 
+/**
+ * Find passive-enabled rules matching $ip and push current state via Icinga2 API.
+ * Called immediately after a new trap is stored so Icinga2 is notified without waiting
+ * for the next periodic housekeeping run.
+ */
+function passive_trigger_for_ip(
+    string            $ip,
+    string            $hostName,
+    DaemonDB          $db,
+    Icinga2PassiveApi $api
+): void {
+    if (!$api->isEnabled()) {
+        return;
+    }
+    try {
+        $rules = $db->fetchAll(
+            'SELECT * FROM snmptrap_monitor'
+            . ' WHERE enabled = 1 AND passive_enabled = 1 AND passive_service != \'\''
+        );
+    } catch (\Throwable $e) {
+        return;
+    }
+    if (empty($rules)) {
+        return;
+    }
+
+    $pdo = $db->connection();
+    foreach ($rules as $rule) {
+        $patterns = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
+        $matched  = false;
+        foreach ($patterns as $pat) {
+            if (host_matches_pattern($ip, $pat)
+                || ($hostName !== '' && host_matches_pattern($hostName, $pat))) {
+                $matched = true;
+                break;
+            }
+        }
+        if (!$matched) {
+            continue;
+        }
+
+        $icingaHost = $api->discoverHostName($ip);
+        if ($icingaHost === null) {
+            daemon_log('DEBUG', 'passive: no Icinga2 host found for ' . $ip
+                . ' (rule #' . $rule['id'] . ' "' . $rule['name'] . '")');
+            continue;
+        }
+
+        [$code, $output] = $api->evalRule($rule, $pdo);
+        $ok = $api->submit($icingaHost, $rule['passive_service'], $code, $output);
+        daemon_log('INFO', 'passive: submitted ' . $output
+            . ' for host=' . $icingaHost . ' service="' . $rule['passive_service'] . '"'
+            . ($ok ? '' : ' (API error)'));
+    }
+}
+
+/**
+ * Find notif-enabled rules matching $ip and push incidents to Icinga Notifications.
+ */
+function notif_trigger_for_ip(
+    string                  $ip,
+    string                  $hostName,
+    DaemonDB                $db,
+    IcingaNotificationsApi  $api
+): void {
+    try {
+        $rules = $db->fetchAll(
+            'SELECT * FROM snmptrap_monitor WHERE enabled = 1 AND notif_enabled = 1'
+        );
+    } catch (\Throwable $e) {
+        return;
+    }
+    if (empty($rules)) return;
+
+    $pdo = $db->connection();
+    foreach ($rules as $rule) {
+        $patterns = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
+        $matched  = false;
+        foreach ($patterns as $pat) {
+            if (host_matches_pattern($ip, $pat)
+                || ($hostName !== '' && host_matches_pattern($hostName, $pat))) {
+                $matched = true; break;
+            }
+        }
+        if (!$matched) continue;
+        $api->pushRule($rule, $pdo);
+    }
+}
+
 function process_trap(
     array $rawTrap,
     DaemonFilterEngine $filters,
     DaemonOidResolver  $resolver,
     DaemonTrapWriter   $writer,
-    bool               $resolveHostnames
+    bool               $resolveHostnames,
+    ?Icinga2PassiveApi       $passiveApi = null,
+    ?IcingaNotificationsApi  $notifApi   = null
 ): void {
     $oid = $rawTrap['trap_oid'] ?? '';
     [$trapName, $sevOverride, $msgTemplate, $sevRules] = $resolver->resolve($oid);
@@ -2053,6 +2798,26 @@ function process_trap(
             . ($trap['trap_name'] ?: $oid)
             . ' from ' . $hostIp
             . ' (severity=' . $trap['severity'] . ')');
+    }
+
+    // Push passive check result immediately for matching passive-enabled rules
+    if ($passiveApi !== null) {
+        passive_trigger_for_ip($hostIp, (string)($trap['host_name'] ?? ''), $writer->db(), $passiveApi);
+    }
+
+    // Push notifications incidents for matching notif-enabled rules
+    if ($notifApi !== null && $notifApi->isEnabled()) {
+        notif_trigger_for_ip($hostIp, (string)($trap['host_name'] ?? ''), $writer->db(), $notifApi);
+    }
+
+    // Coherent event correlation: auto-acknowledge the matching problem trap
+    $resolveInfo = $resolver->resolvesTrap($oid);
+    if ($resolveInfo) {
+        $n = $writer->autoResolve($trap, $resolveInfo);
+        if ($n > 0) {
+            daemon_log('INFO', 'Auto-resolved ' . $n . ' trap(s) from ' . $hostIp
+                . ' via ' . ($trap['trap_name'] ?: $oid));
+        }
     }
 }
 
@@ -2136,6 +2901,136 @@ function housekeeping_auto_expiry(DaemonDB $db, bool $isPg): void
 
         daemon_log('INFO', 'Housekeeping: auto-expired ' . count($ids)
             . ' trap(s) for monitor rule #' . $rule['id']);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Passive check housekeeping — push current state for all passive-enabled rules
+// ---------------------------------------------------------------------------
+function housekeeping_passive_checks(DaemonDB $db, Icinga2PassiveApi $api): void
+{
+    if (!$api->isEnabled()) {
+        return;
+    }
+    try {
+        $rules = $db->fetchAll(
+            'SELECT * FROM snmptrap_monitor'
+            . ' WHERE enabled = 1 AND passive_enabled = 1 AND passive_service != \'\''
+        );
+    } catch (\Throwable $e) {
+        return;
+    }
+    if (empty($rules)) {
+        return;
+    }
+
+    $pdo = $db->connection();
+
+    foreach ($rules as $rule) {
+        $patterns = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
+        if (empty($patterns)) {
+            continue;
+        }
+
+        // Find distinct IPs that have traps in the lookback window for this rule
+        $lookbackHours = (int)($rule['lookback_hours'] ?? 2);
+        $onlyUnacked   = (bool)(int)($rule['only_unacked'] ?? 1);
+        $since         = gmdate('Y-m-d H:i:s', time() - $lookbackHours * 3600);
+        $oidFilter     = $rule['trap_oid_filter'] ?: null;
+
+        $sql    = 'SELECT DISTINCT host_address, host_name FROM snmptrap WHERE received_at >= ?';
+        $params = [$since];
+        if ($onlyUnacked) {
+            $sql .= ' AND acknowledged = 0';
+        }
+        if ($oidFilter !== null) {
+            $sql   .= ' AND trap_oid LIKE ?';
+            $params[] = rtrim($oidFilter, '.') . '%';
+        }
+
+        try {
+            $hosts = $pdo->prepare($sql);
+            $hosts->execute($params);
+            $trapHosts = $hosts->fetchAll(\PDO::FETCH_ASSOC);
+        } catch (\Throwable $e) {
+            continue;
+        }
+
+        // Collect IPs that actually match this rule's patterns
+        $matchedIps = [];
+        foreach ($trapHosts as $row) {
+            $ip       = $row['host_address'] ?? '';
+            $hostName = $row['host_name']    ?? '';
+            foreach ($patterns as $pat) {
+                if (host_matches_pattern($ip, $pat)
+                    || ($hostName !== '' && host_matches_pattern($hostName, $pat))) {
+                    $matchedIps[$ip] = $hostName;
+                    break;
+                }
+            }
+        }
+
+        // Also try to discover and submit for hosts explicitly listed in patterns that
+        // currently have NO traps (they should receive OK).
+        // We only do this for literal IPs/hostnames (no wildcards/CIDRs).
+        foreach ($patterns as $pat) {
+            if (strpbrk($pat, '*?/') === false) {
+                // Literal IP or hostname — may have no current traps, but we must push OK
+                if (!isset($matchedIps[$pat])) {
+                    $matchedIps[$pat] = '';
+                }
+            }
+        }
+
+        if (empty($matchedIps)) {
+            // No matching hosts known at all — still try patterns for OK submission
+            [$code, $output] = $api->evalRule($rule, $pdo);
+            // Only submit OK when we have a known host to target — skip for wildcard-only rules
+            continue;
+        }
+
+        // For each matched host, discover Icinga2 host name and submit
+        foreach ($matchedIps as $ip => $hostName) {
+            $icingaHost = $api->discoverHostName($ip);
+            if ($icingaHost === null && $hostName !== '') {
+                $icingaHost = $api->discoverHostName($hostName);
+            }
+            if ($icingaHost === null) {
+                // Try the pattern itself as a hostname (for literal-hostname patterns)
+                $icingaHost = $api->discoverHostName($ip);
+            }
+            if ($icingaHost === null) {
+                daemon_log('DEBUG', 'passive housekeeping: no Icinga2 host for ' . $ip
+                    . ' (rule #' . $rule['id'] . ')');
+                continue;
+            }
+            [$code, $output] = $api->evalRule($rule, $pdo);
+            $ok = $api->submit($icingaHost, $rule['passive_service'], $code, $output);
+            daemon_log('DEBUG', 'passive housekeeping: ' . $output
+                . ' host=' . $icingaHost . ' service="' . $rule['passive_service'] . '"'
+                . ($ok ? '' : ' (API error)'));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notifications housekeeping — push current state for all notif-enabled rules
+// ---------------------------------------------------------------------------
+function housekeeping_notifications(DaemonDB $db, IcingaNotificationsApi $api): void
+{
+    if (!$api->isEnabled()) return;
+    try {
+        $rules = $db->fetchAll(
+            'SELECT * FROM snmptrap_monitor WHERE enabled = 1 AND notif_enabled = 1'
+        );
+    } catch (\Throwable $e) {
+        return;
+    }
+    if (empty($rules)) return;
+
+    $pdo = $db->connection();
+    foreach ($rules as $rule) {
+        $api->pushRule($rule, $pdo);
     }
 }
 
@@ -2238,11 +3133,21 @@ try {
     exit(1);
 }
 
-$filters  = new DaemonFilterEngine($db);
-$resolver = new DaemonOidResolver($db);
+$filters      = new DaemonFilterEngine($db);
+$filterInterval = (int)($cfg['daemon']['filter_reload_interval'] ?? 10);
+$oidInterval  = (int)($cfg['daemon']['oid_reload_interval'] ?? $filterInterval);
+$resolver = new DaemonOidResolver($db, $oidInterval);
 $dedupEnabled    = ($cfg['daemon']['dedup_enabled']     ?? '1') !== '0';
 $autoMergeWindow = (int)($cfg['daemon']['auto_merge_window'] ?? 0);
 $writer          = new DaemonTrapWriter($db, $dedupEnabled, $autoMergeWindow);
+$passiveApi      = new Icinga2PassiveApi($cfg['icinga2api'] ?? []);
+if ($passiveApi->isEnabled()) {
+    daemon_log('INFO', 'Icinga2 passive API configured (' . ($cfg['icinga2api']['url'] ?? '') . ')');
+}
+$notifApi = new IcingaNotificationsApi($cfg['notifications'] ?? []);
+if ($notifApi->isEnabled()) {
+    daemon_log('INFO', 'Icinga Notifications configured (' . ($cfg['notifications']['url'] ?? '') . ')');
+}
 $filters->reload();
 
 $spoolType = strtolower(trim($cfg['spool']['type'] ?? 'none'));
@@ -2269,12 +3174,13 @@ $moduleConfigPath = $configPath !== '' ? dirname($configPath) . '/config.ini' : 
 $configIniMtime   = 0; // initialised after drop_privileges() with daemon-user permissions
 
 $resolveHostnames = (bool)(int)($cfg['daemon']['resolve_hostnames'] ?? 0);
-$filterInterval   = (int)($cfg['daemon']['filter_reload_interval']  ?? 10);
 $autoAckHours     = (int)($cfg['housekeeping']['auto_ack_hours']              ?? 0);
 $retDays          = (int)($cfg['housekeeping']['retention_days']              ?? 0);
 $ackRetDays       = (int)($cfg['housekeeping']['retention_acknowledged_days'] ?? 0);
-$lastHousekeeping = 0;
+$lastHousekeeping     = 0;
 $housekeepingInterval = 900; // run every 15 minutes
+$lastPassiveCheck     = 0;
+$passiveCheckInterval = (int)($cfg['daemon']['passive_check_interval'] ?? 60);
 $listenAddr       = $cfg['daemon']['listen_address'] ?? '0.0.0.0';
 $listenPort       = (int)($cfg['daemon']['listen_port'] ?? 162);
 $pidFile          = $cfg['daemon']['pid_file'] ?? '/var/run/snmptraps-daemon.pid';
@@ -2330,7 +3236,7 @@ if (function_exists('pcntl_signal')) {
         $running = false;
     });
     pcntl_signal(SIGHUP, function () use (&$reloadRules) {
-        daemon_log('INFO', 'SIGHUP received - reloading filter rules');
+        daemon_log('INFO', 'SIGHUP received - reloading rules and OID overrides');
         $reloadRules = true;
     });
 }
@@ -2373,7 +3279,7 @@ while ($running) {
                 if ($spoolType !== 'none') {
                     $spoolMgr->spoolRaw($trap);
                 } else {
-                    process_trap($trap, $filters, $resolver, $writer, $resolveHostnames);
+                    process_trap($trap, $filters, $resolver, $writer, $resolveHostnames, $passiveApi, $notifApi);
                 }
             }
         }
@@ -2382,7 +3288,7 @@ while ($running) {
     // Drain spool queue - process buffered traps in idle time
     if ($spoolType !== 'none') {
         foreach ($spoolMgr->drainBatch(50) as $spooledTrap) {
-            process_trap($spooledTrap, $filters, $resolver, $writer, $resolveHostnames);
+            process_trap($spooledTrap, $filters, $resolver, $writer, $resolveHostnames, $passiveApi, $notifApi);
         }
     }
 
@@ -2407,9 +3313,23 @@ while ($running) {
         }
     }
 
+    // Reload triggered by web UI save (flag file)
+    $reloadFlagFile = '/tmp/snmptraps_daemon_reload';
+    if (file_exists($reloadFlagFile)) {
+        @unlink($reloadFlagFile);
+        $filters->reload();
+        $resolver->forceReload();
+        daemon_log('INFO', 'Reloaded rules and OID overrides (flag file trigger)');
+        // Trigger passive checks immediately so acknowledge/rule-changes are reflected quickly
+        housekeeping_passive_checks($db, $passiveApi);
+        housekeeping_notifications($db, $notifApi);
+        $lastPassiveCheck = time();
+    }
+
     // Reload on SIGHUP
     if ($reloadRules) {
         $filters->reload();
+        $resolver->forceReload();
         if ($moduleConfigPath !== '' && $configIniMtime !== -1) {
             $reloadedCfg    = load_config($configPath);
             $newV3users     = parse_v3users($reloadedCfg);
@@ -2422,9 +3342,21 @@ while ($running) {
         $reloadRules = false;
     }
 
+    // Periodic passive check: push current state for all passive-enabled rules
+    if ($passiveApi->isEnabled() && (time() - $lastPassiveCheck >= $passiveCheckInterval)) {
+        $lastPassiveCheck = time();
+        housekeeping_passive_checks($db, $passiveApi);
+        housekeeping_notifications($db, $notifApi);
+    } elseif ($notifApi->isEnabled() && (time() - $lastPassiveCheck >= $passiveCheckInterval)) {
+        $lastPassiveCheck = time();
+        housekeeping_notifications($db, $notifApi);
+    }
+
     // Periodic housekeeping: auto-acknowledge, retention, and per-rule auto-expiry
     if (time() - $lastHousekeeping >= $housekeepingInterval) {
         $lastHousekeeping = time();
+        housekeeping_passive_checks($db, $passiveApi); // also run after auto-expiry
+        housekeeping_notifications($db, $notifApi);
         housekeeping_auto_expiry($db, $db->getType() === 'pgsql');
         if ($autoAckHours > 0 || $retDays > 0 || $ackRetDays > 0) {
             try {

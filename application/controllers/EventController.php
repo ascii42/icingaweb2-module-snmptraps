@@ -105,6 +105,7 @@ class EventController extends Controller
         $this->view->canAck          = $this->hasPermission('snmptraps/acknowledge');
         $this->view->canDelete       = $this->hasPermission('snmptraps/delete');
         $this->view->canManageFilters = $this->hasPermission('snmptraps/manage-filters');
+        $this->view->canManageMibs   = $this->hasPermission('snmptraps/manage-mibs');
     }
 
     // -------------------------------------------------------------------------

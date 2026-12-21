@@ -1,0 +1,128 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->translate('Icinga Notifications') ?></h2>
+<p class="description">
+  <?= $this->translate('Push SNMP trap state changes to the Icinga Notifications daemon. When enabled per monitor rule, the daemon submits events to') ?>
+  <code>POST /v1/process-event</code>
+  <?= $this->translate('whenever matching traps arrive or the state changes.') ?>
+</p>
+
+<?php $sec = $this->config->getSection('notifications'); ?>
+<?php $currentUrl = $sec->get('url', ''); ?>
+<?php $isUnix = str_starts_with($currentUrl, 'unix://'); ?>
+
+<form method="post" action="<?= $this->href('snmptraps/config/notifications') ?>" class="icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="notif_url"><?= $this->translate('Listener URL') ?></label>
+    </div>
+    <input type="text" id="notif_url" name="notif_url"
+           placeholder="http://localhost:5680"
+           value="<?= $this->escape($currentUrl) ?>">
+    <p class="description">
+      <?= $this->translate('Use') ?> <code>http://localhost:5680</code> <?= $this->translate('for TCP with Basic Auth, or') ?>
+      <code>unix:///run/icinga-notifications/api.sock</code>
+      <?= $this->translate('for the Unix socket (recommended — no password needed, identified by OS user).') ?>
+    </p>
+  </div>
+
+  <div id="tcp-auth-opts" <?= $isUnix ? 'style="display:none"' : '' ?>>
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="notif_username"><?= $this->translate('Source Username') ?></label>
+    </div>
+    <input type="text" id="notif_username" name="notif_username"
+           placeholder="snmptraps"
+           value="<?= $this->escape($sec->get('username', '')) ?>">
+    <p class="description">
+      <?= $this->translate('The') ?> <em><?= $this->translate('Listener Username') ?></em>
+      <?= $this->translate('set on the source in Icinga Notifications Web. Source type should be') ?> <code>snmptraps</code>.
+    </p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="notif_password"><?= $this->translate('Source Password') ?></label>
+    </div>
+    <input type="password" id="notif_password" name="notif_password"
+           value="<?= $this->escape($sec->get('password', '')) ?>">
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="cb-notif-ssl"><?= $this->translate('Verify SSL') ?></label>
+    </div>
+    <input type="checkbox" id="cb-notif-ssl" name="verify_ssl" value="1" class="sr-only"
+           <?= (int)$sec->get('verify_ssl', '0') ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-notif-ssl" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-notif-ssl"><?= $this->translate('Verify SSL certificate') ?></label>
+  </div>
+  </div><!-- #tcp-auth-opts -->
+
+  <script>
+  (function() {
+    var urlInput = document.getElementById('notif_url');
+    var tcpOpts  = document.getElementById('tcp-auth-opts');
+    function update() {
+      tcpOpts.style.display = urlInput.value.trim().startsWith('unix://') ? 'none' : '';
+    }
+    urlInput.addEventListener('input', update);
+    update();
+  })();
+  </script>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" name="save" value="1" class="btn-primary">
+      <?= $this->translate('Save') ?>
+    </button>
+    <button type="submit" name="test_connection" value="1" class="link-button">
+      <?= $this->translate('Save &amp; Test Connection') ?>
+    </button>
+  </div>
+</form>
+
+<div style="margin-top:24px;border:1px solid #2a6fa8;border-radius:4px;padding:10px 14px;background:rgba(42,111,168,.07)">
+  <strong><?= $this->translate('Setup — Unix socket (recommended for local daemon):') ?></strong>
+  <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
+    <li>
+      <?= $this->translate('Add the daemon OS user to the') ?> <code>icinga-notifications</code>
+      <?= $this->translate('group so it can reach the socket:') ?>
+      <code>sudo usermod -aG icinga-notifications icinga</code>
+      <?= $this->translate('(restart the daemon after to apply the new group).') ?>
+    </li>
+    <li>
+      <?= $this->translate('In Icinga Notifications Web, go to') ?>
+      <strong><?= $this->translate('Configuration -> Sources') ?></strong>
+      <?= $this->translate('and create a source: Type') ?> <code>snmptraps</code>,
+      <?= $this->translate('Listener Username') ?> <code>icinga</code>
+      <?= $this->translate('(the OS user the daemon runs as), leave password empty.') ?>
+    </li>
+    <li>
+      <?= $this->translate('Set Listener URL to') ?>
+      <code>unix:///run/icinga-notifications/api.sock</code>
+      <?= $this->translate('above and save.') ?>
+    </li>
+    <li>
+      <?= $this->translate('Create an') ?> <strong><?= $this->translate('Event Rule') ?></strong>
+      <?= $this->translate('in Icinga Notifications Web with Source Type') ?> <code>snmptraps</code>
+      <?= $this->translate('and assign contacts/channels.') ?>
+    </li>
+  </ol>
+  <details style="margin-top:10px">
+    <summary style="cursor:pointer;color:#6ea9d7"><?= $this->translate('TCP setup (if daemon runs on a different host)') ?></summary>
+    <ol style="margin:6px 0 0 18px;padding:0;line-height:1.8">
+      <li>
+        <?= $this->translate('Enable the TCP listener in') ?> <code>/etc/icinga-notifications/config.yml</code>:
+        <?= $this->translate('uncomment') ?> <code>address: "localhost:5680"</code>.
+      </li>
+      <li>
+        <?= $this->translate('Create a source in Icinga Notifications Web: Type') ?> <code>snmptraps</code>,
+        <?= $this->translate('Listener Username + Password of your choice.') ?>
+      </li>
+      <li><?= $this->translate('Enter') ?> <code>http://localhost:5680</code> <?= $this->translate('and those credentials above.') ?></li>
+    </ol>
+  </details>
+</div>
+</div>

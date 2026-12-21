@@ -102,6 +102,86 @@ if ($isEdit) {
     <label for="cb-mon-enabled"><?= $this->translate('Rule enabled') ?></label>
   </div>
 
+  <div class="control-group" style="margin-top:20px;border-top:1px solid rgba(255,255,255,.1);padding-top:16px">
+    <div class="control-label-group"><label for="cb-passive-enabled"><?= $this->translate('Passive Check') ?></label></div>
+    <input type="checkbox" id="cb-passive-enabled" name="passive_enabled" value="1" class="sr-only"
+           <?= !empty($rule['passive_enabled']) ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-passive-enabled" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-passive-enabled"><?= $this->translate('Push passive check results to Icinga2') ?></label>
+    <p class="description">
+      <?= $this->translate('When enabled, the daemon pushes a passive check result to Icinga2 whenever a matching trap arrives, and again every minute. Host name is auto-discovered from the Icinga2 API using the trap source IP. Requires') ?>
+      <a href="<?= $this->href('snmptraps/config/icinga2api') ?>"><?= $this->translate('Icinga2 API credentials') ?></a>.
+    </p>
+  </div>
+
+  <div id="passive-opts" <?= empty($rule['passive_enabled']) ? 'style="display:none"' : '' ?>>
+
+  <div class="control-group">
+    <div class="control-label-group"><label for="passive_service"><?= $this->translate('Service Name') ?></label></div>
+    <input type="text" id="passive_service" name="passive_service"
+           value="<?= $this->escape($rule['passive_service'] ?? '') ?>"
+           placeholder="<?= $this->translate('e.g. SNMP Traps') ?>">
+    <p class="description">
+      <?= $this->translate('Icinga2 service object name to submit passive results to. The service must exist on the target host and have') ?>
+      <code>enable_active_checks = false</code> <?= $this->translate('and') ?> <code>enable_passive_checks = true</code>.
+    </p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group"><label for="passive_output_mode"><?= $this->translate('Output Mode') ?></label></div>
+    <select id="passive_output_mode" name="passive_output_mode">
+      <?php $curMode = $rule['passive_output_mode'] ?? 'summary'; ?>
+      <option value="summary"  <?= $curMode === 'summary'  ? 'selected' : '' ?>><?= $this->translate('Summary — count-based (e.g. "1 warning trap(s)")') ?></option>
+      <option value="detailed" <?= $curMode === 'detailed' ? 'selected' : '' ?>><?= $this->translate('Detailed — individual trap messages sorted by severity') ?></option>
+      <option value="last"     <?= $curMode === 'last'     ? 'selected' : '' ?>><?= $this->translate('Last trap only — most recently received trap') ?></option>
+    </select>
+    <p class="description">
+      <?= $this->translate('Controls what appears in the Icinga2 service output.') ?>
+      <strong><?= $this->translate('Detailed') ?></strong>: <?= $this->translate('shows each trap message on its own line, worst severity first — matches active check output.') ?>
+      <strong><?= $this->translate('Last') ?></strong>: <?= $this->translate('shows only the most recent trap regardless of severity.') ?>
+    </p>
+  </div>
+
+  <div class="control-group" id="passive-maxlines-group" <?= (($rule['passive_output_mode'] ?? 'summary') === 'summary') ? 'style="display:none"' : '' ?>>
+    <div class="control-label-group"><label for="passive_max_lines"><?= $this->translate('Max Lines') ?></label></div>
+    <input type="number" id="passive_max_lines" name="passive_max_lines" min="1" max="50"
+           value="<?= (int)($rule['passive_max_lines'] ?? 10) ?>" style="width:80px">
+    <p class="description"><?= $this->translate('Maximum number of trap lines to include in Detailed mode. Remaining traps are shown as "… and N more". Has no effect in Summary or Last mode.') ?></p>
+  </div>
+
+  </div><!-- #passive-opts -->
+
+  <div class="control-group" style="margin-top:20px;border-top:1px solid rgba(255,255,255,.1);padding-top:16px">
+    <div class="control-label-group"><label for="cb-notif-enabled"><?= $this->translate('Icinga Notifications') ?></label></div>
+    <input type="checkbox" id="cb-notif-enabled" name="notif_enabled" value="1" class="sr-only"
+           <?= !empty($rule['notif_enabled']) ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-notif-enabled" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-notif-enabled"><?= $this->translate('Push state changes to Icinga Notifications') ?></label>
+    <p class="description">
+      <?= $this->translate('When enabled, the daemon pushes incidents to the Icinga Notifications daemon whenever this rule\'s state changes (new trap, acknowledgement, expiry). Requires') ?>
+      <a href="<?= $this->href('snmptraps/config/notifications') ?>"><?= $this->translate('Icinga Notifications credentials') ?></a>.
+      <?php if (!empty($rule['id'])): ?>
+      <?= $this->translate('The incident tags are') ?> <code>{"snmptrap_rule_id": "<?= (int)$rule['id'] ?>"}</code>
+      <?= $this->translate('— use this to match event rules in Icinga Notifications Web.') ?>
+      <?php endif ?>
+    </p>
+  </div>
+
+  <script>
+  (function() {
+    var cb   = document.getElementById('cb-passive-enabled');
+    var opts = document.getElementById('passive-opts');
+    var sel  = document.getElementById('passive_output_mode');
+    var maxG = document.getElementById('passive-maxlines-group');
+    function updateEnabled() { opts.style.display = cb.checked ? '' : 'none'; }
+    function updateMode()    { maxG.style.display = (sel.value === 'summary') ? 'none' : ''; }
+    cb.addEventListener('change', updateEnabled);
+    sel.addEventListener('change', updateMode);
+    updateEnabled();
+    updateMode();
+  })();
+  </script>
+
   <div class="control-group form-controls">
     <div class="control-label-group"></div>
     <button type="submit" class="btn-primary"><?= $this->translate('Save Rule') ?></button>

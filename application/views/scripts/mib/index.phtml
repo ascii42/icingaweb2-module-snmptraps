@@ -101,6 +101,7 @@ document.getElementById('toggle-import').addEventListener('click', function() {
       <th><?= $this->translate('Display Name') ?></th>
       <th><?= $this->translate('Severity') ?></th>
       <th><?= $this->translate('Message Template') ?></th>
+      <th><?= $this->translate('Correlation') ?></th>
       <th><?= $this->translate('Updated') ?></th>
       <th></th>
     </tr>
@@ -118,6 +119,23 @@ document.getElementById('toggle-import').addEventListener('click', function() {
         <?php else: ?><span class="text-muted"><?= $this->translate('auto') ?></span><?php endif ?>
       </td>
       <td class="trap-time"><?= $this->escape(mb_strimwidth($ov['message_template'] ?? '', 0, 50, '…')) ?></td>
+      <td class="trap-time">
+        <?php
+        $resolvedByList = $this->resolvedBy[$ov['oid']] ?? [];
+        if (!empty($ov['resolves_oid'])): ?>
+          <span style="color:#8bc34a">-&gt; resolves <?= $this->escape($ov['resolves_oid']) ?></span>
+        <?php endif ?>
+        <?php foreach ($resolvedByList as $rbOv): ?>
+          <span style="color:#ff9800">&lt;- resolved by
+            <a href="<?= $this->href('snmptraps/mib/override', ['oid' => $rbOv['oid']]) ?>">
+              <?= $this->escape($rbOv['display_name'] ?: $rbOv['oid']) ?>
+            </a>
+          </span>
+        <?php endforeach ?>
+        <?php if (empty($ov['resolves_oid']) && empty($resolvedByList)): ?>
+          <span class="text-muted">—</span>
+        <?php endif ?>
+      </td>
       <td class="trap-time"><?= $this->escape(substr($ov['updated_at'] ?? $ov['created_at'], 0, 16)) ?></td>
       <td>
         <?php if ($this->canManage): ?>

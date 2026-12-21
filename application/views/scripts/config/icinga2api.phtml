@@ -1,0 +1,67 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->translate('Icinga2 API') ?></h2>
+<p class="description">
+  <?= $this->translate('Required for passive check submission. The check command uses these credentials to call') ?>
+  <code>POST /v1/actions/process-check-result</code>
+  <?= $this->translate('when run with') ?> <code>--passive</code> <?= $this->translate('or') ?> <code>--passive-only</code>.
+</p>
+
+<?php $sec = $this->config->getSection('icinga2api'); ?>
+
+<form method="post" action="<?= $this->href('snmptraps/config/icinga2api') ?>" class="icinga-form icinga-controls">
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="icinga2_url"><?= $this->translate('Icinga2 API URL') ?></label>
+    </div>
+    <input type="text" id="icinga2_url" name="icinga2_url"
+           placeholder="https://localhost:5665"
+           value="<?= $this->escape($sec->get('url', '')) ?>">
+    <p class="description">
+      <?= $this->translate('Icinga2 REST API endpoint, including port. Usually https://localhost:5665 or https://icinga2-master:5665.') ?>
+    </p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="icinga2_username"><?= $this->translate('API User') ?></label>
+    </div>
+    <input type="text" id="icinga2_username" name="icinga2_username"
+           placeholder="snmptrap-passive"
+           value="<?= $this->escape($sec->get('username', '')) ?>">
+    <p class="description">
+      <?= $this->translate('Icinga2 API user (defined in /etc/icinga2/conf.d/api-users.conf). Needs the') ?>
+      <code>actions/process-check-result</code> <?= $this->translate('permission.') ?>
+    </p>
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="icinga2_password"><?= $this->translate('API Password') ?></label>
+    </div>
+    <input type="password" id="icinga2_password" name="icinga2_password"
+           value="<?= $this->escape($sec->get('password', '')) ?>">
+  </div>
+
+  <div class="control-group">
+    <div class="control-label-group">
+      <label for="cb-i2-ssl"><?= $this->translate('Verify SSL') ?></label>
+    </div>
+    <input type="checkbox" id="cb-i2-ssl" name="verify_ssl" value="1" class="sr-only"
+           <?= (int)$sec->get('verify_ssl', '0') ? 'checked' : '' ?>>
+    <label class="toggle-switch" for="cb-i2-ssl" aria-hidden="true"><span class="toggle-slider"></span></label>
+    <label for="cb-i2-ssl"><?= $this->translate('Verify SSL certificate (disable for self-signed Icinga2 certs)') ?></label>
+  </div>
+
+  <div class="control-group form-controls">
+    <div class="control-label-group"></div>
+    <button type="submit" name="save" value="1" class="btn-primary">
+      <?= $this->translate('Save') ?>
+    </button>
+    <button type="submit" name="test_connection" value="1" class="link-button">
+      <?= $this->translate('Save &amp; Test Connection') ?>
+    </button>
+  </div>
+</form>
+</div>

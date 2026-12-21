@@ -7,10 +7,10 @@
   <?php $eventCount = (int)($this->trap['event_count'] ?? 1); ?>
   <?php $isDedup = $eventCount > 1 && !empty($this->trap['last_seen_at']); ?>
   <tr><th><?= $isDedup ? $this->translate('First Received') : $this->translate('Received') ?></th>
-      <td><?= $this->escape($this->trap['received_at']) ?></td></tr>
+      <td><?= $this->escape($this->formatTs($this->trap['received_at'])) ?></td></tr>
   <?php if ($isDedup): ?>
   <tr><th><?= $this->translate('Last Received') ?></th>
-      <td><?= $this->escape($this->trap['last_seen_at']) ?></td></tr>
+      <td><?= $this->escape($this->formatTs($this->trap['last_seen_at'])) ?></td></tr>
   <tr><th><?= $this->translate('Event Count') ?></th>
       <td><?= $eventCount ?> &times; <?= $this->translate('(deduplicated)') ?></td></tr>
   <?php endif ?>
@@ -37,13 +37,13 @@
         <?= strtoupper($this->escape($this->trap['severity'])) ?>
       </span></td></tr>
   <tr><th><?= $this->translate('Message') ?></th>
-      <td><?= $this->escape($this->trap['message'] ?? '—') ?></td></tr>
+      <td><?= nl2br($this->escape($this->trap['message'] ?? '—')) ?></td></tr>
   <tr><th><?= $this->translate('Acknowledged') ?></th>
       <td>
         <?php if ($this->trap['acknowledged']): ?>
           <?= $this->translate('Yes') ?> —
           <?= $this->escape($this->trap['acknowledged_by']) ?>
-          @ <?= $this->escape($this->trap['acknowledged_at']) ?>
+          @ <?= $this->escape($this->formatTs($this->trap['acknowledged_at'])) ?>
         <?php else: ?>
           <?= $this->translate('No') ?>
         <?php endif ?>
@@ -103,6 +103,13 @@
   <a href="<?= $this->href('snmptraps/filter/add', ['from_trap' => $this->trap['id']]) ?>"
      class="btn-primary" style="text-decoration:none;padding:4px 10px">
     <?= $this->translate('Create Filter') ?>
+  </a>
+  <?php endif ?>
+
+  <?php if ($this->canManageMibs): ?>
+  <a href="<?= $this->href('snmptraps/mib/override', ['from_trap' => $this->trap['id']]) ?>"
+     class="btn-primary" style="text-decoration:none;padding:4px 10px">
+    <?= $this->translate('Create Override') ?>
   </a>
   <?php endif ?>
 </div>

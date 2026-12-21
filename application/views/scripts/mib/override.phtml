@@ -6,6 +6,7 @@
 
 <?php
 $ov = $this->existing;
+$pf = $this->prefill ?? [];   // pre-fill data from a trap (from_trap param)
 $isEdit = $ov !== null;
 $formAction = $isEdit
   ? $this->href('snmptraps/mib/override', ['oid' => $ov['oid']])
@@ -26,28 +27,49 @@ $opsMap = [
 $sevRules = $ov['severity_rules'] ?? [];
 ?>
 
+<?php if (!empty($this->resolvedByOverrides)): ?>
+<div style="border:1px solid #ff9800;border-radius:4px;padding:8px 12px;margin-bottom:14px;background:rgba(255,152,0,.07)">
+  <strong><?= $this->translate('Note:') ?></strong>
+  <?= $this->translate('This trap will be auto-acknowledged by the following recovery override(s):') ?>
+  <ul style="margin:4px 0 0 16px;padding:0">
+    <?php foreach ($this->resolvedByOverrides as $rbOv): ?>
+    <li>
+      <a href="<?= $this->href('snmptraps/mib/override', ['oid' => $rbOv['oid']]) ?>">
+        <?= $this->escape($rbOv['display_name'] ?: $rbOv['oid']) ?>
+      </a>
+      (<?= $this->escape($rbOv['oid']) ?>)
+      <?php if (!empty($rbOv['resolve_varbind'])): ?>
+        — <?= $this->translate('match varbind:') ?> <code><?= $this->escape($rbOv['resolve_varbind']) ?></code>
+      <?php endif ?>
+    </li>
+    <?php endforeach ?>
+  </ul>
+</div>
+<?php endif ?>
+
 <form method="post" action="<?= $formAction ?>" class="icinga-form icinga-controls" id="override-form">
   <input type="hidden" name="severity_rules_json" id="svr-json">
 
   <div class="control-group">
     <div class="control-label-group"><label><?= $this->translate('OID') ?> *</label></div>
     <input type="text" name="oid" required placeholder="1.3.6.1.4.1.9.9.187.0.1"
-           value="<?= $this->escape($ov['oid'] ?? '') ?>"
+           value="<?= $this->escape($ov['oid'] ?? $pf['oid'] ?? '') ?>"
            <?= $isEdit ? 'readonly' : '' ?>>
     <p class="description"><?= $this->translate('Numeric OID (dotted decimal). Cannot be changed after creation.') ?></p>
   </div>
   <div class="control-group">
     <div class="control-label-group"><label><?= $this->translate('Display Name') ?></label></div>
     <input type="text" name="display_name"
-           value="<?= $this->escape($ov['display_name'] ?? '') ?>"
+           value="<?= $this->escape($ov['display_name'] ?? $pf['display_name'] ?? '') ?>"
            placeholder="<?= $this->translate('e.g. cpuHighUtilization') ?>">
   </div>
   <div class="control-group">
     <div class="control-label-group"><label><?= $this->translate('Static Severity') ?></label></div>
     <select name="severity">
       <option value=""><?= $this->translate('— use value rules below —') ?></option>
+      <?php $curSev = $ov['severity'] ?? $pf['severity'] ?? ''; ?>
       <?php foreach ($sevOptions as $sev): ?>
-      <option value="<?= $sev ?>" <?= (($ov['severity'] ?? '') === $sev) ? 'selected' : '' ?>>
+      <option value="<?= $sev ?>" <?= ($curSev === $sev) ? 'selected' : '' ?>>
         <?= strtoupper($sev) ?>
       </option>
       <?php endforeach ?>
@@ -65,10 +87,29 @@ $sevRules = $ov['severity_rules'] ?? [];
     + <?= $this->translate('Add Severity Rule') ?>
   </button>
 
+  <h3 style="margin-top:20px"><?= $this->translate('Coherent Event Correlation') ?></h3>
+  <p class="description" style="margin-top:0">
+    <?= $this->translate('When this trap arrives, automatically acknowledge matching open problem traps from the same host. Leave empty to disable.') ?>
+  </p>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Resolves Trap OID') ?></label></div>
+    <input type="text" name="resolves_oid"
+           value="<?= $this->escape($ov['resolves_oid'] ?? '') ?>"
+           placeholder="<?= $this->translate('e.g. 1.3.6.1.4.1.12356.101.2.0.802') ?>">
+    <p class="description"><?= $this->translate('Numeric OID or trap name of the problem trap to auto-acknowledge (e.g. the "Down" OID paired with this "Up" trap).') ?></p>
+  </div>
+  <div class="control-group">
+    <div class="control-label-group"><label><?= $this->translate('Match Varbind') ?></label></div>
+    <input type="text" name="resolve_varbind"
+           value="<?= $this->escape($ov['resolve_varbind'] ?? '') ?>"
+           placeholder="<?= $this->translate('e.g. fgWcApSerial, fgWcApName') ?>">
+    <p class="description"><?= $this->translate('Optional: comma-separated varbind OIDs or names — all must match (AND) between this recovery trap and the problem trap. Leave empty to match all problem traps from the same host.') ?></p>
+  </div>
+
   <div class="control-group" style="margin-top:16px">
     <div class="control-label-group"><label><?= $this->translate('Message Template') ?></label></div>
     <textarea name="message_template" rows="4"
-              placeholder="<?= $this->escape($this->translate('e.g. CPU on {host_name}: $1%')) ?>"><?= $this->escape($ov['message_template'] ?? '') ?></textarea>
+              placeholder="<?= $this->escape($this->translate('e.g. CPU on {host_name}: $1%')) ?>"><?= $this->escape($ov['message_template'] ?? $pf['message_template'] ?? '') ?></textarea>
     <p class="description">
       <code>{host_name}</code>, <code>{host_address}</code>, <code>{trap_oid}</code>,
       <code>{trap_name}</code>, <code>{severity}</code>, <code>{community}</code>,

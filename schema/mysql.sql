@@ -225,3 +225,25 @@ CREATE TABLE IF NOT EXISTS `snmptrap_satellite` (
 ALTER TABLE `snmptrap`
   ADD COLUMN IF NOT EXISTS `satellite` VARCHAR(64) DEFAULT NULL
   COMMENT 'Satellite ID if trap was forwarded via HTTP ingest';
+
+-- Migration: coherent event correlation — recovery trap auto-acknowledges problem traps
+ALTER TABLE `snmptrap_oid_override`
+  ADD COLUMN IF NOT EXISTS `resolves_oid` VARCHAR(255) DEFAULT NULL
+  COMMENT 'Numeric OID or trap name: when this trap arrives, auto-acknowledge matching traps with that OID',
+  ADD COLUMN IF NOT EXISTS `resolve_varbind` VARCHAR(255) DEFAULT NULL
+  COMMENT 'Varbind OID or oid_name that must share the same value between the recovery and problem trap';
+
+-- Migration: daemon-driven passive checks per monitor rule
+ALTER TABLE `snmptrap_monitor`
+  ADD COLUMN IF NOT EXISTS `passive_enabled`     TINYINT(1)   NOT NULL DEFAULT 0
+      COMMENT 'Push passive check results to Icinga2 when traps arrive or window clears',
+  ADD COLUMN IF NOT EXISTS `passive_service`     VARCHAR(255) NOT NULL DEFAULT ''
+      COMMENT 'Icinga2 service object name to submit passive results to',
+  ADD COLUMN IF NOT EXISTS `passive_output_mode` VARCHAR(20)  NOT NULL DEFAULT 'summary'
+      COMMENT 'summary | detailed | last',
+  ADD COLUMN IF NOT EXISTS `passive_max_lines`   SMALLINT     NOT NULL DEFAULT 10
+      COMMENT 'Max trap lines to include in detailed output mode';
+
+ALTER TABLE `snmptrap_monitor`
+  ADD COLUMN IF NOT EXISTS `notif_enabled` TINYINT(1) NOT NULL DEFAULT 0
+      COMMENT 'Push state change incidents to Icinga Notifications daemon';

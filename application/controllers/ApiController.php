@@ -101,6 +101,8 @@ class ApiController extends Controller
 
             $deduped = $this->insertTrap($pdo, $isPg, $satelliteId, $hostAddress, $trapOid, $community, $varbinds, $snmpVersion);
 
+            $this->autoResolveTrap($pdo, $trapOid, $hostAddress, $varbinds);
+
             if ($satelliteId !== '') {
                 $this->upsertSatellite($pdo, $isPg, $satelliteId, $sourceIp, null, true);
             }
@@ -353,6 +355,87 @@ class ApiController extends Controller
             }
         }
         return $currentSeverity;
+    }
+
+    private function autoResolveTrap(\PDO $pdo, string $trapOid, string $hostAddress, array $varbinds): void
+    {
+        try {
+            $st = $pdo->prepare(
+                'SELECT resolves_oid, resolve_varbind FROM snmptrap_oid_override'
+                . ' WHERE oid = ? AND resolves_oid IS NOT NULL'
+            );
+            $st->execute([$trapOid]);
+            $row = $st->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                return;
+            }
+            $resolvesOid    = (string)$row['resolves_oid'];
+            $resolveVarbind = $row['resolve_varbind'] ?: null;
+            $now            = date('Y-m-d H:i:s');
+
+            // Parse comma-separated varbind keys
+            $vbKeys = $resolveVarbind
+                ? array_values(array_filter(array_map('trim', explode(',', $resolveVarbind))))
+                : [];
+
+            if (!empty($vbKeys)) {
+                $matchValues = [];
+                foreach ($vbKeys as $vbKey) {
+                    $found = null;
+                    foreach ($varbinds as $vb) {
+                        if (!is_array($vb)) continue;
+                        $vbOid  = trim($vb['oid'] ?? '');
+                        $vbName = trim($vb['oid_name'] ?? $vb['name'] ?? '');
+                        if ($vbOid === $vbKey || $vbName === $vbKey) {
+                            $found = (string)($vb['value'] ?? '');
+                            break;
+                        }
+                    }
+                    if ($found === null) {
+                        return; // Required varbind absent in recovery trap
+                    }
+                    $matchValues[$vbKey] = $found;
+                }
+
+                $existsClauses = [];
+                $params = [$hostAddress, $resolvesOid, $resolvesOid];
+                foreach ($matchValues as $vbKey => $matchValue) {
+                    $existsClauses[] = 'EXISTS (SELECT 1 FROM snmptrap_varbind v'
+                        . ' WHERE v.trap_id = s.id'
+                        . '   AND (v.oid = ? OR v.oid_name = ?)'
+                        . '   AND v.value = ?)';
+                    array_push($params, $vbKey, $vbKey, $matchValue);
+                }
+
+                $st2 = $pdo->prepare(
+                    'SELECT s.id FROM snmptrap s'
+                    . ' WHERE s.host_address = ?'
+                    . '   AND (s.trap_oid = ? OR s.trap_name = ?)'
+                    . '   AND s.acknowledged = 0'
+                    . '   AND ' . implode(' AND ', $existsClauses)
+                );
+                $st2->execute($params);
+            } else {
+                $st2 = $pdo->prepare(
+                    'SELECT id FROM snmptrap'
+                    . ' WHERE host_address = ?'
+                    . '   AND (trap_oid = ? OR trap_name = ?)'
+                    . '   AND acknowledged = 0'
+                );
+                $st2->execute([$hostAddress, $resolvesOid, $resolvesOid]);
+            }
+
+            $ids = $st2->fetchAll(\PDO::FETCH_COLUMN);
+            if (!empty($ids)) {
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $pdo->prepare(
+                    "UPDATE snmptrap SET acknowledged = 1, acknowledged_by = 'auto-resolve',"
+                    . " acknowledged_at = ? WHERE id IN ({$placeholders})"
+                )->execute(array_merge([$now], $ids));
+            }
+        } catch (\Exception $_) {
+            // Non-critical — don't fail the ingest on auto-resolve errors
+        }
     }
 
     private function upsertSatellite(

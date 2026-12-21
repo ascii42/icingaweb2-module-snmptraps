@@ -181,6 +181,7 @@ class FilterController extends Controller
         $this->assertHttpMethod('POST');
         $id = (int) $this->params->getRequired('id');
         $this->backend->deleteFilterRule($id);
+        $this->signalDaemonReload();
         $this->redirectNow(Url::fromPath('snmptraps/filter'));
     }
 
@@ -194,6 +195,7 @@ class FilterController extends Controller
         $id      = (int) $this->params->getRequired('id');
         $enabled = (bool) $this->params->get('enabled', 1);
         $this->backend->toggleFilterRule($id, $enabled);
+        $this->signalDaemonReload();
         $this->redirectNow(Url::fromPath('snmptraps/filter'));
     }
 
@@ -223,6 +225,7 @@ class FilterController extends Controller
             $created++;
         }
 
+        $this->signalDaemonReload();
         $this->redirectNow(Url::fromPath('snmptraps/filter', [
             'defaults_created' => $created,
             'defaults_skipped' => $skipped,
@@ -396,6 +399,11 @@ class FilterController extends Controller
     // -------------------------------------------------------------------------
     // Shared form-handling logic
     // -------------------------------------------------------------------------
+    private function signalDaemonReload(): void
+    {
+        @touch('/tmp/snmptraps_daemon_reload');
+    }
+
     private function _handleRuleForm(?int $id = null): void
     {
         if (!$this->getRequest()->isPost()) {
@@ -445,6 +453,7 @@ class FilterController extends Controller
         }
 
         $this->backend->saveFilterRule($data, $id);
+        $this->signalDaemonReload();
         $this->redirectNow(Url::fromPath('snmptraps/filter'));
     }
 }

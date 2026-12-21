@@ -326,9 +326,9 @@ class CheckCommand extends Command
             [$label, $exitCode] = $this->_sevToIcingaState($lastReceived['severity'] ?? 'unknown');
             $msg      = $lastReceived['message'] ?? $lastReceived['trap_name'] ?? '';
             $received = $lastReceived['received_at'] !== ''
-                ? ' (Received: ' . substr($lastReceived['received_at'], 0, 19) . ')'
+                ? 'Received: ' . substr($lastReceived['received_at'], 0, 19)
                 : '';
-            echo "[{$label}] {$msg}{$received} | {$perfdata}\n";
+            echo $this->_formatTrapOutput($label, $msg, $received, $perfdata) . "\n";
             $this->_doExit($exitCode);
         }
 
@@ -337,9 +337,9 @@ class CheckCommand extends Command
             if ($lastExitCode === 0) {
                 $msg      = $lastReceived['message'] ?? $lastReceived['trap_name'] ?? '';
                 $received = $lastReceived['received_at'] !== ''
-                    ? ' (Received: ' . substr($lastReceived['received_at'], 0, 19) . ')'
+                    ? 'Received: ' . substr($lastReceived['received_at'], 0, 19)
                     : '';
-                echo "[OK] {$msg}{$received} | {$perfdata}\n";
+                echo $this->_formatTrapOutput('OK', $msg, $received, $perfdata) . "\n";
                 $this->_doExit(0);
             }
         }
@@ -375,13 +375,10 @@ class CheckCommand extends Command
         foreach ($matched as $t) {
             [$label] = $this->_sevToIcingaState($t['sev']);
             $msg      = $t['msg'] !== '' ? $t['msg'] : '(no message)';
-            $received = $t['time'] !== '' ? " (Received: {$t['time']})" : '';
-            if ($first) {
-                echo "[{$label}] {$msg}{$received} | {$perfdata}\n";
-                $first = false;
-            } else {
-                echo "[{$label}] {$msg}{$received}\n";
-            }
+            $received = $t['time'] !== '' ? 'Received: ' . $t['time'] : '';
+            $pd       = $first ? $perfdata : '';
+            echo $this->_formatTrapOutput($label, $msg, $received, $pd) . "\n";
+            $first = false;
         }
         $this->_doExit($overallExitCode);
     }
@@ -722,6 +719,33 @@ class CheckCommand extends Command
     private function _oneliner(string $msg): string
     {
         return trim(preg_replace('/\s+/', ' ', str_replace(["\r\n", "\r", "\n"], ' ', $msg)));
+    }
+
+    /**
+     * Format one trap entry for plugin output.
+     * First line:  [STATUS] first_line_of_message (Received: ts) | perfdata
+     * Detail lines: remaining message lines (collapsed blank lines)
+     * When $perfdata is '', no pipe section is appended.
+     */
+    private function _formatTrapOutput(
+        string $label,
+        string $msg,
+        string $received,
+        string $perfdata
+    ): string {
+        $msg   = rtrim(preg_replace('/[ \t]*\n[ \t]*\n[ \t]*/u', "\n", $msg));
+        $lines = explode("\n", $msg);
+        $first = rtrim(array_shift($lines));
+        $pd    = $perfdata !== '' ? " | {$perfdata}" : '';
+        $ts    = $received !== '' ? " ({$received})" : '';
+        $out   = "[{$label}] {$first}{$ts}{$pd}";
+        foreach ($lines as $l) {
+            $l = rtrim($l);
+            if ($l !== '') {
+                $out .= "\n{$l}";
+            }
+        }
+        return $out;
     }
 
     /** Returns [icingaLabel, exitCode] for a given SNMP severity string. */

@@ -1,0 +1,37 @@
+<?php /** @var array $cmds, array $statuses, \Icinga\Web\View $href */ ?>
+<table class="common-table" style="max-width:900px">
+  <thead>
+    <tr>
+      <th><?= $href->translate('CheckCommand') ?></th>
+      <th><?= $href->translate('Description') ?></th>
+      <th><?= $href->translate('Status') ?></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+  <?php foreach ($cmds as $cmd): ?>
+    <?php $status = $statuses[$cmd['name']] ?? 'unknown'; ?>
+    <tr>
+      <td><code><?= $href->escape($cmd['name']) ?></code></td>
+      <td class="description"><?= $href->escape($cmd['description']) ?></td>
+      <td>
+        <?php if ($status === 'exists'): ?>
+          <span class="badge state-ok"><?= $href->translate('exists') ?></span>
+        <?php elseif ($status === 'missing'): ?>
+          <span class="badge state-critical"><?= $href->translate('not in Director') ?></span>
+        <?php else: ?>
+          <span class="badge"><?= $href->translate('unknown') ?></span>
+        <?php endif ?>
+      </td>
+      <td style="white-space:nowrap">
+        <form method="post" action="<?= $href->href('snmptraps/director/push') ?>" style="display:inline">
+          <input type="hidden" name="name" value="<?= $href->escape($cmd['name']) ?>">
+          <button type="submit" class="link-button">
+            <?= $status === 'exists' ? $href->translate('Update') : $href->translate('Push to Director') ?>
+          </button>
+        </form>
+      </td>
+    </tr>
+  <?php endforeach ?>
+  </tbody>
+</table>

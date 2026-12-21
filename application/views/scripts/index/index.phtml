@@ -43,7 +43,7 @@
   <tbody>
   <?php foreach ($this->recentTraps as $trap): ?>
     <tr class="snmptrap severity-<?= $this->escape($trap['severity']) ?>">
-      <td><?= $this->escape($trap['received_at']) ?></td>
+      <td><?= $this->escape($this->formatTs($trap['received_at'])) ?></td>
       <td><?= $this->escape($trap['host_name'] ?: $trap['host_address']) ?></td>
       <td>
         <a href="<?= $this->href('snmptraps/event/show', ['id' => $trap['id']]) ?>">

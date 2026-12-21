@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-blue.svg)](https://www.php.net/)
 [![Monitoring](https://img.shields.io/badge/Monitoring-Icinga%2FNagios-blue.svg)](https://icinga.com/)
-[![Version](https://img.shields.io/badge/version-0.8.0-orange.svg)](module.info)
+[![Version](https://img.shields.io/badge/version-0.10.0-orange.svg)](module.info)
 
 An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Includes a built-in PHP daemon — no dependency on `snmptrapd`. Traps are received, optionally filtered and enriched via MIB data, stored in MySQL/PostgreSQL, and exposed through a full web UI with acknowledgement workflow, role-based access control, and native Icinga check integration.
 
@@ -21,6 +21,9 @@ An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Include
 - **Satellite forwarders** — receive traps forwarded via HTTP ingest from remote snmptrapd instances; source IPs are preserved; heartbeat beacon monitoring via `icingacli snmptraps check satellite`
 - **Acknowledgement workflow** — acknowledge individual traps or bulk-acknowledge filtered views with a single click; manually merge selected traps into one
 - **Monitoring rules** — define host-pattern-based rules exposed as Icinga checks; alert on unacknowledged traps by severity within a configurable lookback window
+- **Passive check push** — per-rule option to push results directly to Icinga2 via its API when a matching trap arrives, without waiting for the next scheduled active check
+- **Icinga Notifications integration** — per-rule option to push incidents to the [icinga-notifications](https://github.com/Icinga/icinga-notifications) daemon via Unix socket (OS-user auth, no credentials required) or TCP; one incident per rule, keyed by `snmptrap_rule_id`
+- **Event correlation** — OID overrides can designate a *recovery OID*; when a recovery trap arrives, the daemon auto-acknowledges all matching open problem traps from the same host, optionally correlated by a shared varbind value
 - **Per-host Icinga check** — `icingacli snmptraps check host` — check any host directly without a monitoring rule; supports `--last-trap-only` and `--reset-on-ok` for auto-recovery
 - **IcingaWeb2 Health panel** — daemon and database status (and Redis if configured) shown in the IcingaWeb2 Health overview; dedicated health page at `snmptraps/health`
 - **Role-based access control** — granular permissions (view / acknowledge / delete / manage filters / manage MIBs / configure) and row-level restrictions (host, severity, community)
@@ -320,6 +323,87 @@ apply Service "SNMP Traps" {
 }
 ```
 
+### Option C: Passive check push (daemon-driven, no polling)
+
+Enable **Passive Check** on a monitoring rule to have the daemon push check results directly to Icinga2 via its API. No scheduled active check is needed — results arrive the moment a matching trap is stored.
+
+**Prerequisites:**
+
+1. Configure the Icinga2 API under **Configuration -> snmptraps -> Icinga2 API**:
+
+   ```ini
+   [icinga2api]
+   url        = https://localhost:5665
+   username   = root
+   password   = yourpassword
+   verify_ssl = 0
+   ```
+
+2. Create a passive service on the target host in Icinga2:
+
+   ```icinga2
+   object Service "SNMP Traps" {
+     host_name             = "fw01"
+     check_command         = "dummy"
+     enable_active_checks  = false
+     enable_passive_checks = true
+   }
+   ```
+
+3. In the monitor rule editor, enable **Passive Check**, set the **Service Name** (e.g. `SNMP Traps`), and choose an output mode:
+   - **Summary** — count-based: `1 critical trap(s)` (one line)
+   - **Detailed** — individual trap messages sorted by severity
+   - **Last trap only** — the most recently received trap
+
+The daemon auto-discovers the Icinga2 host object by querying `GET /v1/objects/hosts?filter=host.address=="${ip}"`.
+
+### Option D: Icinga Notifications incidents
+
+Enable **Push to Icinga Notifications** on a monitor rule to have the daemon post incidents to the [icinga-notifications](https://github.com/Icinga/icinga-notifications) daemon. One incident per rule is maintained, keyed by the tag `{"snmptrap_rule_id": "N"}`. Severity follows the worst unacknowledged trap in the rule's window; the incident closes automatically when no matching traps remain.
+
+**Setup — Unix socket (recommended for local daemon):**
+
+This is the same transport icingadb uses. The daemon identifies itself by OS username — no password stored in config.
+
+1. Add the daemon OS user to the `icinga-notifications` group:
+
+   ```bash
+   sudo usermod -aG icinga-notifications icinga
+   sudo systemctl restart snmptraps-daemon
+   ```
+
+2. In Icinga Notifications Web (**Configuration -> Sources**), create a source:
+   - **Type**: `snmptraps`
+   - **Listener Username**: `icinga` (the OS user the daemon runs as)
+   - Leave the password empty.
+
+3. Set the Listener URL under **Configuration -> snmptraps -> Icinga Notifications**:
+
+   ```
+   unix:///run/icinga-notifications/api.sock
+   ```
+
+4. Create an **Event Rule** in Icinga Notifications Web with Source Type `snmptraps` and assign contacts/channels.
+
+5. Enable **Push to Icinga Notifications** on the desired monitor rules.
+
+**Setup — TCP (remote daemon or non-default setup):**
+
+```ini
+[notifications]
+url      = http://localhost:5680
+username = snmptraps
+password = yourpassword
+```
+
+Enable the TCP listener in `/etc/icinga-notifications/config.yml`:
+```yaml
+listener:
+  address: "localhost:5680"
+```
+
+**Incident tags** per rule are `{"snmptrap_rule_id": "N"}` where `N` is the rule's database ID, shown in the monitor rule editor. Use these in Icinga Notifications event rule filters to route per-rule alerts to different contacts.
+
 ### Housekeeping via cron
 
 ```bash
@@ -412,6 +496,25 @@ This folds the anonymous OID event into the named `fgTrapTest` entry and increme
 - Condition: `Host IP` startswith `10.99.`
 - Condition: `received_hour` lte `4`
 
+## Event Correlation (Auto-resolve)
+
+OID overrides support a **Recovery OID** field. When the daemon receives a trap whose OID matches the recovery OID, it automatically acknowledges all open, unacknowledged traps from the same host that have the problem OID.
+
+Configure under **MIB Management -> OID Overrides -> Edit**:
+
+| Field | Description |
+|-------|-------------|
+| **Resolves OID** | OID of the *problem* trap this trap recovers (numeric or symbolic name) |
+| **Resolve Varbind** | Varbind OID or name whose value must match between recovery and problem trap (optional; use for per-interface or per-tunnel correlation) |
+
+**Example — FortiGate VPN tunnel down / up:**
+
+| Override | Resolves OID | Resolve Varbind |
+|----------|--------------|-----------------|
+| `fgTrapVpnTunUp` | `fgTrapVpnTunDown` | `fgVpnTunEntName` |
+
+When a `fgTrapVpnTunUp` trap arrives, the daemon auto-acknowledges all open `fgTrapVpnTunDown` traps from the same host where `fgVpnTunEntName` has the same value as in the recovery trap.
+
 ## IcingaWeb2 Health Panel
 
 The module registers a health hook that appears in the IcingaWeb2 Health overview alongside icingadb and other modules. It checks:
@@ -457,7 +560,8 @@ icingaweb2-module-snmptraps/
 │   │   ├── MonitorController.php    # monitoring rule management
 │   │   ├── StatsController.php      # statistics and charts
 │   │   ├── AclController.php        # ACL (role/restriction) reference
-│   │   ├── ConfigController.php     # module settings + satellite status
+│   │   ├── ConfigController.php     # module settings (database, daemon, Icinga2 API, notifications, satellite)
+│   │   ├── DirectorController.php   # Director integration + passive check command helpers
 │   │   └── DownloadController.php   # serve daemon files for satellite setup
 │   └── views/scripts/
 │       ├── index/index.phtml        # dashboard
@@ -468,7 +572,7 @@ icingaweb2-module-snmptraps/
 │       ├── monitor/{index,edit}.phtml
 │       ├── stats/index.phtml        # statistics charts
 │       ├── acl/index.phtml
-│       └── config/{index,daemon,database,housekeeping,satellite}.phtml
+│       └── config/{index,daemon,database,housekeeping,icinga2api,notifications,satellite}.phtml
 ├── daemon/
 │   ├── snmptraps-daemon.php              # SNMP trap receiver daemon
 │   ├── snmptraps-daemon.conf.example     # example daemon config
@@ -505,7 +609,7 @@ icingaweb2-module-snmptraps/
 | `snmptrap_filter` | Pre-write filter rules (priority, AND/OR mode, action, conditions as JSON) |
 | `snmptrap_mib` | Registry of uploaded MIB files |
 | `snmptrap_oid_map` | Parsed OID-to-name mapping from MIB files |
-| `snmptrap_monitor` | Monitoring rules (host patterns, severity threshold, lookback window) |
+| `snmptrap_monitor` | Monitoring rules (host patterns, severity threshold, lookback window, passive check config, Icinga Notifications toggle) |
 | `snmptrap_satellite` | Satellite forwarder registry; last beacon and trap timestamps |
 
 ## Security Considerations
@@ -554,6 +658,18 @@ icingaweb2-module-snmptraps/
 - Check beacon script output: `journalctl -u snmptrapd-beacon`
 - Confirm `INGEST_URL`, `ICINGA_USER`, `ICINGA_PASS`, and `SATELLITE_ID` are set correctly in the Python scripts
 - The HTTP ingest endpoint requires the `Accept: application/json` header to bypass the IcingaWeb2 session redirect
+
+**Passive check push not submitting results:**
+- Confirm the Icinga2 API credentials are set under **Configuration -> Icinga2 API** and the "Save & Test Connection" button returns success
+- The daemon auto-discovers the Icinga2 host object by its IP address. If the host has a different IP configured in Icinga2 than the trap source IP (e.g. NAT), host discovery will fail. Check `journalctl -u snmptraps-daemon` for `passive: no Icinga2 host found for <ip>` messages
+- The service must exist on the target host with `enable_active_checks = false` and `enable_passive_checks = true`
+
+**Icinga Notifications push failing (HTTP 0 / no incidents):**
+- Run `sudo journalctl -u icinga-notifications` and look for validation errors — an invalid source type or event rule with a broken Source Type field will crash the daemon
+- Confirm the `icinga` user is in the `icinga-notifications` group: `groups icinga`. If you just added it, restart the daemon to pick up the new membership
+- For Unix socket transport: verify socket permissions with `ls -la /run/icinga-notifications/api.sock` — the group must include `icinga`
+- For TCP transport: confirm `address: "localhost:5680"` is uncommented in `/etc/icinga-notifications/config.yml`
+- The source in Icinga Notifications Web must have Type `snmptraps` and Listener Username matching the daemon's OS user (`icinga` for Unix socket) or the configured username for TCP
 
 **Auto-merge not working as expected:**
 - Auto-merge matches by `host_address` + time window only; severity is intentionally ignored

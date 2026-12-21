@@ -23,10 +23,16 @@ class MonitorController extends Controller
     // -------------------------------------------------------------------------
     public function indexAction(): void
     {
-        $this->getTabs()->add('monitor', [
-            'label' => $this->translate('Monitoring Rules'),
-            'url'   => Url::fromPath('snmptraps/monitor'),
-        ])->activate('monitor');
+        $this->getTabs()
+            ->add('monitor', [
+                'label' => $this->translate('Monitoring Rules'),
+                'url'   => Url::fromPath('snmptraps/monitor'),
+            ])
+            ->add('director', [
+                'label' => $this->translate('Director Integration'),
+                'url'   => Url::fromPath('snmptraps/director'),
+            ])
+            ->activate('monitor');
 
         $this->view->title    = $this->translate('Monitoring Rules');
         $this->view->rules    = $this->backend->fetchMonitorRules();
@@ -79,6 +85,12 @@ class MonitorController extends Controller
                 'lookback_hours'       => max(1, (int)($post['lookback_hours'] ?? 24)),
                 'only_unacked'         => empty($post['only_unacked']) ? 0 : 1,
                 'auto_ok_after_hours'  => max(0, (int)($post['auto_ok_after_hours'] ?? 0)),
+                'passive_enabled'      => empty($post['passive_enabled']) ? 0 : 1,
+                'passive_service'      => trim($post['passive_service'] ?? ''),
+                'passive_output_mode'  => in_array($post['passive_output_mode'] ?? '', ['summary','detailed','last'], true)
+                                          ? $post['passive_output_mode'] : 'summary',
+                'passive_max_lines'    => max(1, min(50, (int)($post['passive_max_lines'] ?? 10))),
+                'notif_enabled'        => empty($post['notif_enabled']) ? 0 : 1,
                 'enabled'              => empty($post['enabled'])      ? 0 : 1,
                 'created_by'      => $this->Auth()->getUser()->getUsername(),
                 'updated_by'      => $this->Auth()->getUser()->getUsername(),

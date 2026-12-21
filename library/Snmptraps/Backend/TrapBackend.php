@@ -297,20 +297,28 @@ class TrapBackend
 
     public function acknowledgeTrap(int $id, string $username): bool
     {
-        return (bool) $this->db->update('snmptrap', [
+        $result = (bool) $this->db->update('snmptrap', [
             'acknowledged'    => 1,
             'acknowledged_by' => $username,
             'acknowledged_at' => date('Y-m-d H:i:s'),
         ], $this->db->quoteInto('id = ?', $id));
+        if ($result) {
+            @touch('/tmp/snmptraps_daemon_reload');
+        }
+        return $result;
     }
 
     public function unacknowledgeTrap(int $id): bool
     {
-        return (bool) $this->db->update('snmptrap', [
+        $result = (bool) $this->db->update('snmptrap', [
             'acknowledged'    => 0,
             'acknowledged_by' => null,
             'acknowledged_at' => null,
         ], $this->db->quoteInto('id = ?', $id));
+        if ($result) {
+            @touch('/tmp/snmptraps_daemon_reload');
+        }
+        return $result;
     }
 
     public function deleteTrap(int $id): bool
@@ -334,11 +342,15 @@ class TrapBackend
         if (empty($ids)) {
             return 0;
         }
-        return $this->db->update('snmptrap', [
+        $n = $this->db->update('snmptrap', [
             'acknowledged'    => 1,
             'acknowledged_by' => $username,
             'acknowledged_at' => date('Y-m-d H:i:s'),
         ], $this->db->quoteInto('id IN (?) AND acknowledged = 0', $ids));
+        if ($n > 0) {
+            @touch('/tmp/snmptraps_daemon_reload');
+        }
+        return $n;
     }
 
     public function acknowledgeAllTraps(array $filters, ?string $search, string $username): int
@@ -359,11 +371,15 @@ class TrapBackend
                 . ' OR ' . $this->db->quoteInto('message LIKE ?', $like)
                 . ')';
         }
-        return $this->db->update('snmptrap', [
+        $n = $this->db->update('snmptrap', [
             'acknowledged'    => 1,
             'acknowledged_by' => $username,
             'acknowledged_at' => date('Y-m-d H:i:s'),
         ], implode(' AND ', $where));
+        if ($n > 0) {
+            @touch('/tmp/snmptraps_daemon_reload');
+        }
+        return $n;
     }
 
     /**

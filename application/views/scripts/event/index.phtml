@@ -164,9 +164,9 @@ $_limFilterQ = array_merge($this->filters, ['q' => $this->search]);
         <td><?= (int)$trap['id'] ?></td>
         <td class="trap-time">
           <?php $isDedup = !empty($trap['event_count']) && (int)$trap['event_count'] > 1 && !empty($trap['last_seen_at']); ?>
-          <?= $this->escape(substr($isDedup ? $trap['last_seen_at'] : $trap['received_at'], 0, 19)) ?>
+          <?= $this->escape($this->formatTs($isDedup ? $trap['last_seen_at'] : $trap['received_at'])) ?>
           <?php if ($isDedup): ?>
-          <br><small style="color:#888;font-size:.82em"><?= $this->translate('first') ?>: <?= $this->escape(substr($trap['received_at'], 0, 16)) ?></small>
+          <br><small style="color:#888;font-size:.82em"><?= $this->translate('first') ?>: <?= $this->escape($this->formatTs($trap['received_at'], 'Y-m-d H:i')) ?></small>
           <?php endif ?>
         </td>
         <td class="trap-host">

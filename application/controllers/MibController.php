@@ -30,6 +30,11 @@ class MibController extends Controller
     // -------------------------------------------------------------------------
     // MIB list + OID override list
     // -------------------------------------------------------------------------
+    private function signalDaemonReload(): void
+    {
+        @touch('/tmp/snmptraps_daemon_reload');
+    }
+
     public function indexAction(): void
     {
         $this->getTabs()->add('mib', [
@@ -39,8 +44,18 @@ class MibController extends Controller
 
         $this->view->title      = $this->translate('MIB Management');
         $this->view->mibs       = $this->backend->fetchMibs();
-        $this->view->overrides  = $this->backend->fetchOidOverrides();
+        $overrides              = $this->backend->fetchOidOverrides();
+        $this->view->overrides  = $overrides;
         $this->view->canManage  = $this->hasPermission('snmptraps/manage-mibs');
+
+        // Build reverse correlation map: oid/name -> [display_name, oid] of resolving overrides
+        $resolvedBy = [];
+        foreach ($overrides as $ov) {
+            if (!empty($ov['resolves_oid'])) {
+                $resolvedBy[(string)$ov['resolves_oid']][] = $ov;
+            }
+        }
+        $this->view->resolvedBy = $resolvedBy;
     }
 
     // -------------------------------------------------------------------------
@@ -199,6 +214,33 @@ class MibController extends Controller
         }
         $this->view->existing = $existing;
 
+        // Pre-fill from a trap detail page via "Create Override" button
+        $fromTrapId = (int)$this->params->get('from_trap', 0);
+        $this->view->prefill = [];
+        if ($fromTrapId > 0 && $existing === null) {
+            $trap = $this->backend->fetchTrap($fromTrapId);
+            if ($trap) {
+                $varbinds = $this->backend->fetchVarbinds($fromTrapId);
+                $tplParts = [];
+                foreach ($varbinds as $vb) {
+                    $key = !empty($vb['oid_name']) ? $vb['oid_name'] : ($vb['oid'] ?? '');
+                    if ($key !== '') {
+                        $tplParts[] = $key . '={varbind[' . $key . ']}';
+                    }
+                }
+                $tpl = '{trap_name} from {host_name}';
+                if (!empty($tplParts)) {
+                    $tpl .= ': ' . implode(', ', $tplParts);
+                }
+                $this->view->prefill = [
+                    'oid'              => $trap['trap_oid']  ?? '',
+                    'display_name'     => ($trap['trap_name'] !== $trap['trap_oid']) ? ($trap['trap_name'] ?? '') : '',
+                    'severity'         => $trap['severity']  ?? '',
+                    'message_template' => $tpl,
+                ];
+            }
+        }
+
         if ($this->getRequest()->isPost()) {
             $post = $this->getRequest()->getPost();
             $newOid = trim($post['oid'] ?? '');
@@ -236,6 +278,9 @@ class MibController extends Controller
                 }
             }
 
+            $resolvesOid    = trim($post['resolves_oid']    ?? '');
+            $resolveVarbind = trim($post['resolve_varbind'] ?? '');
+
             $isNew = !$this->backend->fetchOidOverride($newOid);
             $this->backend->saveOidOverride([
                 'oid'               => $newOid,
@@ -245,12 +290,30 @@ class MibController extends Controller
                 'severity_rules'    => empty($sevRules) ? null
                                        : json_encode($sevRules, JSON_UNESCAPED_UNICODE),
                 'message_template'  => trim($post['message_template'] ?? '') ?: null,
+                'resolves_oid'      => $resolvesOid !== '' ? $resolvesOid : null,
+                'resolve_varbind'   => ($resolvesOid !== '' && $resolveVarbind !== '') ? $resolveVarbind : null,
                 'created_by'        => $this->Auth()->getUser()->getUsername(),
                 'updated_by'        => $this->Auth()->getUser()->getUsername(),
             ], $isNew);
             Notification::success($this->translate('OID override saved.'));
+            $this->signalDaemonReload();
             $this->redirectNow(Url::fromPath('snmptraps/mib'));
         }
+
+        // For the edit form: find which other overrides resolve this OID
+        $resolvedByOverrides = [];
+        if ($oid) {
+            foreach ($this->backend->fetchOidOverrides() as $ov) {
+                $resOid = (string)($ov['resolves_oid'] ?? '');
+                if ($resOid === '' || $ov['oid'] === $oid) {
+                    continue;
+                }
+                if ($resOid === $oid || ($existing && $resOid === ($existing['display_name'] ?? ''))) {
+                    $resolvedByOverrides[] = $ov;
+                }
+            }
+        }
+        $this->view->resolvedByOverrides = $resolvedByOverrides;
     }
 
     private function normalizeToNewRuleFormat(array $rules): array
@@ -409,6 +472,8 @@ class MibController extends Controller
                     'severity'         => $ov['severity'] ?: null,
                     'severity_rules'   => $sevRules,
                     'message_template' => trim($ov['message_template'] ?? '') ?: null,
+                    'resolves_oid'     => trim($ov['resolves_oid']    ?? '') ?: null,
+                    'resolve_varbind'  => trim($ov['resolve_varbind'] ?? '') ?: null,
                     'created_by'       => $isNew ? $user : ($ov['created_by'] ?? $user),
                     'updated_by'       => $user,
                 ], $isNew);

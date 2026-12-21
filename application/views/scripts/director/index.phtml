@@ -1,0 +1,97 @@
+<?php /** @var \Icinga\Web\View $this */ ?>
+<div class="controls"><?= $this->tabs ?></div>
+<div class="content">
+<h2><?= $this->translate('Icinga Director Integration') ?></h2>
+
+<?php if (!$this->hasConfig): ?>
+<div class="alert" style="border:1px solid #ff9800;border-radius:4px;padding:10px 14px;margin-bottom:16px;background:rgba(255,152,0,.07)">
+  <strong><?= $this->translate('Not configured.') ?></strong>
+  <?= $this->translate('Set up the Director API connection first.') ?>
+  <a href="<?= $this->href('snmptraps/config/director') ?>"><?= $this->translate('Go to Director config') ?></a>
+</div>
+<?php else: ?>
+
+<?php if ($this->connError !== null): ?>
+<div class="alert" style="border:1px solid #e74c3c;border-radius:4px;padding:10px 14px;margin-bottom:16px;background:rgba(231,76,60,.07)">
+  <strong><?= $this->translate('Connection error:') ?></strong>
+  <?= $this->escape($this->connError) ?>
+  <a href="<?= $this->href('snmptraps/config/director') ?>"><?= $this->translate('Edit config') ?></a>
+</div>
+<?php else: ?>
+
+<p class="description">
+  <?= sprintf(
+    $this->translate('Connected to Director at %s.'),
+    '<code>' . $this->escape($this->dirUrl) . '</code>'
+  ) ?>
+</p>
+
+<?php
+$active  = array_filter($this->commands, fn($c) => !$c['passive']);
+$passive = array_filter($this->commands, fn($c) =>  $c['passive']);
+?>
+
+<h3><?= $this->translate('Active Check Commands') ?></h3>
+<p class="description"><?= $this->translate('Icinga schedules and runs these commands, capturing the exit code directly. No extra configuration required.') ?></p>
+<?= $this->partial('director/_cmdtable.phtml', ['cmds' => $active, 'statuses' => $this->statuses, 'href' => $this]) ?>
+
+<h3 style="margin-top:24px"><?= $this->translate('Passive Check Commands') ?></h3>
+<div style="border:1px solid #2a6fa8;border-radius:4px;padding:10px 14px;margin-bottom:12px;background:rgba(42,111,168,.07)">
+  <strong><?= $this->translate('How passive mode works:') ?></strong>
+  <ol style="margin:6px 0 0 18px;padding:0;line-height:1.7">
+    <li><?= $this->translate('Push the passive command below to Director.') ?></li>
+    <li>
+      <?= $this->translate('Configure the') ?>
+      <a href="<?= $this->href('snmptraps/config/icinga2api') ?>"><?= $this->translate('Icinga2 API credentials') ?></a>
+      <?= $this->translate('— the command submits results there instead of returning an exit code.') ?>
+    </li>
+    <li>
+      <?= $this->translate('Create the service in Icinga2 with') ?>
+      <code>enable_active_checks = false</code> <?= $this->translate('and') ?> <code>enable_passive_checks = true</code>
+      <?= $this->translate('(Director cannot set this via the service template API in this version — apply it directly in') ?>
+      <code>/etc/icinga2/</code>).
+    </li>
+    <li>
+      <?= $this->translate('Run the command from cron:') ?><br>
+      <code style="display:block;margin-top:4px;padding:4px 6px;background:rgba(0,0,0,.2);border-radius:3px;font-size:.85em">*/5 * * * * nagios /usr/bin/icingacli snmptraps check host --host $HOST_IP --passive-only --passive-host "$HOST_NAME" --passive-service "SNMP Traps"</code>
+    </li>
+  </ol>
+  <p style="margin:10px 0 0">
+    <?= $this->translate('Example Icinga2 service definition:') ?>
+  </p>
+  <pre style="margin:4px 0 0;padding:8px;background:rgba(0,0,0,.2);border-radius:3px;font-size:.82em;overflow-x:auto">apply Service "SNMP Traps Passive" {
+  check_command         = "snmptrap_host_passive"
+  enable_active_checks  = false
+  enable_passive_checks = true
+  check_interval        = 1d   /* freshness window only */
+  check_timeout         = 60
+  assign where host.vars.snmp_trap_passive == true
+}</pre>
+</div>
+<?= $this->partial('director/_cmdtable.phtml', ['cmds' => $passive, 'statuses' => $this->statuses, 'href' => $this]) ?>
+
+<div class="icinga-controls" style="margin-top:20px">
+  <h3 style="margin-top:0"><?= $this->translate('Deploy') ?></h3>
+  <p class="description">
+    <?= $this->translate('After pushing commands, deploy to make them active in Icinga2.') ?>
+  </p>
+  <form method="post" action="<?= $this->href('snmptraps/director/deploy') ?>">
+    <button type="submit" class="btn-primary">
+      <?= $this->translate('Deploy to Icinga2') ?>
+    </button>
+  </form>
+</div>
+
+<?php endif ?>
+<?php endif ?>
+
+<p style="margin-top:20px">
+  <a href="<?= $this->href('snmptraps/config/director') ?>" class="link-button">
+    <?= $this->translate('Edit Director config') ?>
+  </a>
+  &nbsp;|&nbsp;
+  <a href="<?= $this->href('snmptraps/config/icinga2api') ?>" class="link-button">
+    <?= $this->translate('Edit Icinga2 API config') ?>
+  </a>
+</p>
+</div>
