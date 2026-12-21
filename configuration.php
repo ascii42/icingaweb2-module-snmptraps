@@ -93,7 +93,7 @@ $this->provideRestriction(
 // -------------------------------------------------------------------------
 $this->provideSearchUrl(
     $this->translate('SNMP Traps'),
-    'snmptraps/event?q=%s',
+    'snmptraps/event?q=%s&_in_search=1',
     60
 );
 
