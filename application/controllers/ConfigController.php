@@ -586,20 +586,21 @@ class ConfigController extends Controller
                 ]);
 
                 if ($isUnix) {
-                    $socketPath = substr($url, 7);
-                    $ch = curl_init();
-                    curl_setopt_array($ch, [
-                        CURLOPT_URL              => 'http://localhost/v1/process-event',
-                        CURLOPT_UNIX_SOCKET_PATH => $socketPath,
-                        CURLOPT_POST             => true,
-                        CURLOPT_POSTFIELDS       => $body,
-                        CURLOPT_HTTPHEADER       => ['Content-Type: application/json'],
-                        CURLOPT_RETURNTRANSFER   => true,
-                        CURLOPT_TIMEOUT          => 5,
-                    ]);
-                    curl_exec($ch);
-                    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    curl_close($ch);
+                    $socketPath = substr($url, 7); // strip "unix://"
+                    if (file_exists($socketPath) && filetype($socketPath) === 'socket') {
+                        Notification::success($this->translate(
+                            'Configuration saved. Socket file found. '
+                            . 'Live HTTP test is not possible from the web process (different OS user); '
+                            . 'the daemon will use the socket directly.'
+                        ));
+                    } else {
+                        Notification::error($this->translate(
+                            'Configuration saved. Socket file not found — '
+                            . 'check the path and ensure icinga-notifications is running.'
+                        ));
+                    }
+                    $this->redirectNow(Url::fromPath('snmptraps/config/notifications'));
+                    return;
                 } else {
                     $ctx = stream_context_create([
                         'http' => [

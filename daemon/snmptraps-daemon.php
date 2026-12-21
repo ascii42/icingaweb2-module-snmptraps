@@ -2326,7 +2326,7 @@ class IcingaNotificationsApi
         $window        = "last {$lookback}h" . ($onlyUnacked ? ', unacked' : '');
 
         $since = date('Y-m-d H:i:s', time() - $lookback * 3600);
-        $sql   = 'SELECT severity, trap_name, message, host_address, host_name, received_at'
+        $sql   = 'SELECT severity, trap_name, trap_oid, message, host_address, host_name, received_at'
                . ' FROM snmptrap WHERE received_at >= ?';
         $params = [$since];
         if ($onlyUnacked) $sql .= ' AND acknowledged = 0';
@@ -2350,7 +2350,7 @@ class IcingaNotificationsApi
             $name = $t['host_name']    ?? '';
             $hit  = false;
             foreach ($patterns as $p) {
-                if (host_matches_pattern($p, $ip) || ($name && host_matches_pattern($p, $name))) {
+                if (host_matches_pattern($ip, $p) || ($name && host_matches_pattern($name, $p))) {
                     $hit = true; break;
                 }
             }
