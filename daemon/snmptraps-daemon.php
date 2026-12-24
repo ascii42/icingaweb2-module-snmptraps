@@ -1713,6 +1713,18 @@ class DaemonTrapWriter
                 ]);
             }
 
+            foreach ($trap['tags'] ?? [] as $tag) {
+                $tag = trim((string)$tag);
+                if ($tag === '') continue;
+                try {
+                    $pdo->prepare(
+                        $isPg
+                            ? 'INSERT INTO snmptrap_tag (trap_id, tag) VALUES (?,?) ON CONFLICT DO NOTHING'
+                            : 'INSERT IGNORE INTO snmptrap_tag (trap_id, tag) VALUES (?,?)'
+                    )->execute([$trapId, $tag]);
+                } catch (\Throwable $_) {}
+            }
+
             $pdo->commit();
             return $trapId;
         } catch (\Throwable $e) {
@@ -1890,13 +1902,15 @@ class SpoolManager
 
     public function getType(): string { return $this->type; }
 
-    public function spoolRaw(array $rawTrap): void
+    public function spoolRaw(array $rawTrap): bool
     {
         if ($this->type === 'file') {
             $this->spoolFile($rawTrap);
+            return true;
         } elseif ($this->type === 'redis') {
-            $this->spoolRedis($rawTrap);
+            return $this->spoolRedis($rawTrap);
         }
+        return false;
     }
 
     public function drainBatch(int $max = 50): array
@@ -1949,22 +1963,23 @@ class SpoolManager
         return $traps;
     }
 
-    private function spoolRedis(array $rawTrap): void
+    private function spoolRedis(array $rawTrap): bool
     {
         if ($this->redis !== null) {
             try {
                 $this->redis->lpush($this->redisKey, json_encode($rawTrap, JSON_UNESCAPED_UNICODE));
-                return;
+                return true;
             } catch (\Throwable $e) {
                 daemon_log('WARNING', 'Redis spool write failed: ' . $e->getMessage()
-                    . ($this->fileFallback ? ' - writing to file fallback' : ''));
-                $this->redis = null; // mark dead until next reconnect attempt
+                    . ($this->fileFallback ? ' - writing to file fallback' : ' - falling back to direct write'));
+                $this->redis = null;
             }
         }
-        // Redis unavailable - write to file fallback if configured, else discard
         if ($this->fileFallback) {
             $this->spoolFile($rawTrap);
+            return true;
         }
+        return false;
     }
 
     private function drainRedis(int $max): array
@@ -2398,12 +2413,14 @@ class IcingaNotificationsApi
         $message = implode("\n", $lines);
 
         $isOk  = ($severity === 'ok');
+        $tags  = ['snmptrap_rule_id' => (string)$ruleId];
         $event = [
-            'name'     => "SNMP Traps — {$ruleName}",
-            'tags'     => ['snmptrap_rule_id' => (string)$ruleId],
-            'severity' => $severity,
-            'summary'  => $summary,
-            'incident' => true,
+            'name'      => "SNMP Traps — {$ruleName}",
+            'tags'      => $tags,
+            'relations' => $tags,
+            'severity'  => $severity,
+            'summary'   => $summary,
+            'incident'  => true,
         ];
         if ($message !== '') {
             $event['message'] = $message;
@@ -2423,6 +2440,99 @@ class IcingaNotificationsApi
         }
         daemon_log('WARNING', "notifications: push failed for rule \"{$ruleName}\" HTTP {$code}");
         return false;
+    }
+
+    /**
+     * Push a single trap as an individual event (not an incident).
+     * This enables per-host / per-trapname / per-severity filtering in icinga-notifications event rules.
+     */
+    public function pushTrapEvent(array $trap, int $ruleId, string $ruleName): bool
+    {
+        if (!$this->enabled) return false;
+
+        $sev = $trap['severity'] ?? 'info';
+        $icingSev = match (true) {
+            in_array($sev, ['debug','info','notice'], true)                       => 'ok',
+            $sev === 'warning'                                                     => 'warning',
+            in_array($sev, ['error','critical','alert','emergency'], true)        => 'critical',
+            default                                                                => 'warning',
+        };
+
+        $host    = $trap['host_address'] ?? '';
+        $hname   = $trap['host_name']    ?? $host;
+        $tname   = $trap['trap_name']    ?? $trap['trap_oid'] ?? '';
+        $program = $tname !== '' ? $tname : ($trap['trap_oid'] ?? '');
+
+        $hostDisplay = ($hname !== '' && $hname !== $host)
+            ? "{$hname} ({$host})" : ($hname ?: $host);
+
+        $tags = [
+            'event_type'       => 'trap',
+            'snmptrap_rule_id' => (string)$ruleId,
+            'host_address'     => $host,
+            'host_name'        => $hname,
+            'trap_name'        => $trap['trap_name'] ?? '',
+            'trap_oid'         => $trap['trap_oid']  ?? '',
+        ];
+        $event = [
+            'name'      => "SNMP Trap: {$ruleName} {$hostDisplay}",
+            'tags'      => $tags,
+            'relations' => $tags,
+            'severity'  => $icingSev,
+            'summary'   => strtoupper($sev) . ' ' . ($program !== '' ? "[{$program}]" : $hostDisplay),
+            'incident'  => true,
+        ];
+        if (!empty($trap['message'])) {
+            $event['message'] = rtrim($trap['message']);
+        }
+
+        $json = json_encode($event, JSON_UNESCAPED_UNICODE);
+        $code = $this->isUnixSocket
+            ? $this->postViaSocket($json)
+            : $this->postViaTcp($json);
+
+        if ($code === 204) {
+            daemon_log('DEBUG', "notifications: trap event pushed rule=\"{$ruleName}\" host={$host} trap={$tname} sev={$sev}");
+            return true;
+        }
+        daemon_log('WARNING', "notifications: trap event push failed rule=\"{$ruleName}\" HTTP {$code}");
+        return false;
+    }
+
+    public function pushTrapClose(array $trap, int $ruleId, string $ruleName): bool
+    {
+        if (!$this->enabled) return false;
+
+        $host    = $trap['host_address'] ?? '';
+        $hname   = $trap['host_name']    ?? $host;
+        $ackedBy = $trap['acknowledged_by'] ?? 'user';
+
+        $hostDisplay = ($hname !== '' && $hname !== $host)
+            ? "{$hname} ({$host})" : ($hname ?: $host);
+
+        $tags = [
+            'event_type'       => 'trap',
+            'snmptrap_rule_id' => (string)$ruleId,
+            'host_address'     => $host,
+            'host_name'        => $hname,
+            'trap_name'        => $trap['trap_name'] ?? '',
+            'trap_oid'         => $trap['trap_oid']  ?? '',
+        ];
+        $event = [
+            'name'      => "SNMP Trap: {$ruleName} {$hostDisplay}",
+            'tags'      => $tags,
+            'relations' => $tags,
+            'severity'  => 'ok',
+            'summary'   => 'OK acknowledged by ' . $ackedBy,
+            'incident'  => true,
+            'close'     => true,
+        ];
+
+        $json = json_encode($event, JSON_UNESCAPED_UNICODE);
+        $code = $this->isUnixSocket
+            ? $this->postViaSocket($json)
+            : $this->postViaTcp($json);
+        return $code === 204;
     }
 
     private function postViaTcp(string $json): int
@@ -2696,11 +2806,12 @@ function passive_trigger_for_ip(
 }
 
 /**
- * Find notif-enabled rules matching $ip and push incidents to Icinga Notifications.
+ * Find notif-enabled rules matching $trap['host_address'] and push:
+ *   1. Per-trap event (immediate, filterable by host/trap_name/severity in event rules)
+ *   2. Aggregate rule incident (current state of the full lookback window)
  */
-function notif_trigger_for_ip(
-    string                  $ip,
-    string                  $hostName,
+function notif_trigger_for_trap(
+    array                   $trap,
     DaemonDB                $db,
     IcingaNotificationsApi  $api
 ): void {
@@ -2713,7 +2824,10 @@ function notif_trigger_for_ip(
     }
     if (empty($rules)) return;
 
-    $pdo = $db->connection();
+    $ip       = $trap['host_address'] ?? '';
+    $hostName = (string)($trap['host_name'] ?? '');
+    $pdo      = $db->connection();
+
     foreach ($rules as $rule) {
         $patterns = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
         $matched  = false;
@@ -2724,6 +2838,11 @@ function notif_trigger_for_ip(
             }
         }
         if (!$matched) continue;
+
+        // Per-trap event: enables host/trap_name/severity filtering in icinga-notifications event rules
+        $api->pushTrapEvent($trap, (int)$rule['id'], $rule['name']);
+
+        // Aggregate incident: current state of the full lookback window for this rule
         $api->pushRule($rule, $pdo);
     }
 }
@@ -2805,9 +2924,9 @@ function process_trap(
         passive_trigger_for_ip($hostIp, (string)($trap['host_name'] ?? ''), $writer->db(), $passiveApi);
     }
 
-    // Push notifications incidents for matching notif-enabled rules
+    // Push notifications for matching notif-enabled rules (per-trap event + aggregate incident)
     if ($notifApi !== null && $notifApi->isEnabled()) {
-        notif_trigger_for_ip($hostIp, (string)($trap['host_name'] ?? ''), $writer->db(), $notifApi);
+        notif_trigger_for_trap($trap, $writer->db(), $notifApi);
     }
 
     // Coherent event correlation: auto-acknowledge the matching problem trap
@@ -3010,6 +3129,74 @@ function housekeeping_passive_checks(DaemonDB $db, Icinga2PassiveApi $api): void
                 . ' host=' . $icingaHost . ' service="' . $rule['passive_service'] . '"'
                 . ($ok ? '' : ' (API error)'));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Close icinga-notifications incidents for newly-acknowledged or deleted traps
+// ---------------------------------------------------------------------------
+function close_acked_trap_events(DaemonDB $db, IcingaNotificationsApi $api, string &$lastAckTs): void
+{
+    if (!$api->isEnabled()) return;
+
+    try {
+        $pdo = $db->connection();
+
+        $rules = $pdo->query(
+            'SELECT * FROM snmptrap_monitor WHERE enabled = 1 AND notif_enabled = 1'
+        )->fetchAll(\PDO::FETCH_ASSOC);
+
+        $stmt = $pdo->prepare(
+            'SELECT host_address, host_name, trap_name, trap_oid, severity, acknowledged_by
+               FROM snmptrap
+              WHERE acknowledged = 1 AND acknowledged_at > ?
+              LIMIT 200'
+        );
+        $stmt->execute([$lastAckTs]);
+        $traps = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+    } catch (\Throwable $e) {
+        daemon_log('WARNING', 'notifications: trap ack-close query failed: ' . $e->getMessage());
+        return;
+    }
+
+    // Always run hard-delete regardless of whether there are traps to close
+    try {
+        $pdo->exec(
+            "DELETE FROM snmptrap WHERE delete_pending = 1"
+            . " AND acknowledged_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 SECOND)"
+        );
+    } catch (\Throwable $e) {
+        daemon_log('WARNING', 'notifications: trap hard-delete failed: ' . $e->getMessage());
+    }
+
+    if (empty($traps) || empty($rules)) return;
+
+    $lastAckTs = date('Y-m-d H:i:s');
+    $closed    = 0;
+
+    foreach ($traps as $trap) {
+        $ip       = $trap['host_address'] ?? '';
+        $hostName = (string)($trap['host_name'] ?? '');
+
+        foreach ($rules as $rule) {
+            $patterns = json_decode($rule['host_patterns'] ?? '[]', true) ?? [];
+            $matched  = empty($patterns);
+            foreach ($patterns as $pat) {
+                if (host_matches_pattern($ip, $pat)
+                    || ($hostName !== '' && host_matches_pattern($hostName, $pat))) {
+                    $matched = true;
+                    break;
+                }
+            }
+            if (!$matched) continue;
+
+            $api->pushTrapClose($trap, (int)$rule['id'], $rule['name']);
+            $closed++;
+        }
+    }
+
+    if ($closed > 0) {
+        daemon_log('DEBUG', 'notifications: closed trap incidents for ' . $closed . ' trap×rule combination(s)');
     }
 }
 
@@ -3250,6 +3437,10 @@ $buf    = '';
 $sender = '';
 $port   = 0;
 
+$ackCheckInterval = 5;
+$ackCheckNextAt   = time() + $ackCheckInterval;
+$lastAckTs        = date('Y-m-d H:i:s');
+
 while ($running) {
     $reads   = [$sock];
     $writes  = null;
@@ -3276,8 +3467,8 @@ while ($running) {
         if ($bytes > 0) {
             $trap = parse_snmp_trap($buf, $sender, $v3users);
             if ($trap !== null) {
-                if ($spoolType !== 'none') {
-                    $spoolMgr->spoolRaw($trap);
+                if ($spoolType !== 'none' && $spoolMgr->spoolRaw($trap)) {
+                    // spooled; will be drained below
                 } else {
                     process_trap($trap, $filters, $resolver, $writer, $resolveHostnames, $passiveApi, $notifApi);
                 }
@@ -3340,6 +3531,12 @@ while ($running) {
             }
         }
         $reloadRules = false;
+    }
+
+    // Close icinga-notifications incidents for newly-acknowledged or deleted traps (every 5 s)
+    if ($notifApi->isEnabled() && time() >= $ackCheckNextAt) {
+        close_acked_trap_events($db, $notifApi, $lastAckTs);
+        $ackCheckNextAt = time() + $ackCheckInterval;
     }
 
     // Periodic passive check: push current state for all passive-enabled rules

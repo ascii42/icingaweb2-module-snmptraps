@@ -6,6 +6,11 @@ Called by snmptrapd via the 'traphandle' directive.
 Reads trap data from stdin and forwards it to the central
 IcingaWeb2 snmptraps module's HTTP ingest API.
 
+If CONFIG_FILE exists (written by snmptrapd-beacon.py), filter rules
+from the central server are applied before forwarding. Traps matching
+a 'drop' rule are discarded locally; traps matching an 'accept' rule
+bypass subsequent rules. Version-based accept flags are also honoured.
+
 Preserves the original sender IP for all SNMP versions.
 Requires Python 3.4+ and no non-standard libraries.
 
@@ -35,6 +40,10 @@ TIMEOUT = 10
 # Log file for this handler (errors go here, not to syslog)
 LOG_FILE = "/var/log/snmptrapd-http-handler.log"
 
+# Config file written by snmptrapd-beacon.py. Set to empty string to disable
+# local pre-filtering (all traps forwarded unconditionally).
+CONFIG_FILE = "/var/lib/snmptraps/satellite-config.json"
+
 # Set to True to log every raw trap received — useful for diagnosing parse issues
 DEBUG = False
 
@@ -59,6 +68,99 @@ def log(msg: str) -> None:
     except OSError:
         pass  # don't crash the handler if the log file is unwritable
 
+
+# ---------------------------------------------------------------------------
+# Local config + pre-filtering
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    if not CONFIG_FILE:
+        return {}
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _test_op(op: str, actual: str, expected: str) -> bool:
+    al, el = actual.lower(), expected.lower()
+    if op in ("eq", "equals"):  return al == el
+    if op == "ne":              return al != el
+    if op == "contains":        return el in al
+    if op == "startswith":      return al.startswith(el)
+    if op == "endswith":        return al.endswith(el)
+    if op == "regex":
+        try:
+            return bool(re.search(expected, actual, re.IGNORECASE))
+        except re.error:
+            return False
+    if op in ("lt", "lte", "gt", "gte"):
+        try:
+            a, e = float(actual), float(expected)
+            if op == "lt":  return a < e
+            if op == "lte": return a <= e
+            if op == "gt":  return a > e
+            if op == "gte": return a >= e
+        except (ValueError, TypeError):
+            return False
+    return False
+
+
+def _matches_condition(trap: dict, cond: dict) -> bool:
+    field    = cond.get("field", "")
+    op       = cond.get("operator", "eq")
+    expected = str(cond.get("value", ""))
+
+    if field == "varbind_oid":
+        values = [str(vb.get("oid", "")) for vb in trap.get("varbinds", [])]
+    elif field == "varbind_value":
+        values = [str(vb.get("value", "")) for vb in trap.get("varbinds", [])]
+    elif field == "snmpv3_user":
+        values = [str(trap.get("community", ""))]
+    else:
+        values = [str(trap.get(field, ""))]
+
+    return any(_test_op(op, v, expected) for v in values)
+
+
+def _matches_rule(trap: dict, rule: dict) -> bool:
+    conditions = rule.get("conditions", [])
+    if not conditions:
+        return False
+    match_mode = rule.get("match_mode", "all")
+    if match_mode == "any":
+        return any(_matches_condition(trap, c) for c in conditions)
+    return all(_matches_condition(trap, c) for c in conditions)
+
+
+def should_forward(trap: dict, cfg: dict) -> bool:
+    """Return False if the trap should be dropped locally."""
+    if not cfg:
+        return True
+
+    version = trap.get("snmp_version", 2)
+    accept_key = {1: "accept_v1", 2: "accept_v2c", 3: "accept_v3"}.get(version, "accept_v2c")
+    if not cfg.get(accept_key, True):
+        return False
+
+    rules = sorted(cfg.get("filter_rules", []), key=lambda r: int(r.get("priority", 100)))
+    for rule in rules:
+        if not _matches_rule(trap, rule):
+            continue
+        action = rule.get("action", "")
+        if action == "drop":
+            return False
+        if action == "accept":
+            return True  # short-circuit: skip remaining rules
+
+    return True  # default: forward
+
+
+# ---------------------------------------------------------------------------
+# Trap parsing
+# ---------------------------------------------------------------------------
 
 def parse_trap(lines: list) -> dict | None:
     """
@@ -161,7 +263,7 @@ def parse_trap(lines: list) -> dict | None:
         # snmpTrapEnterprise.0 — SNMPv1 fallback (snmptrapd sets snmpTrapOID.0 from this)
         elif oid == '1.3.6.1.6.3.1.1.4.3.0':
             enterprise_oid = value
-        # snmpTrapCommunity.0 — added by snmptrapd for SNMPv1→v2 translation; use as fallback
+        # snmpTrapCommunity.0 — added by snmptrapd for SNMPv1->v2 translation; use as fallback
         elif oid == '1.3.6.1.6.3.18.1.4.0' and not community:
             community = value
         else:
@@ -208,6 +310,13 @@ def main() -> None:
     if DEBUG:
         log(f"DEBUG parsed: host={trap['host_address']} oid={trap['trap_oid']} "
             f"community={repr(trap['community'])} varbinds={len(trap['varbinds'])}")
+
+    # Apply local pre-filter from central config (populated by snmptrapd-beacon.py)
+    cfg = load_config()
+    if not should_forward(trap, cfg):
+        if DEBUG:
+            log(f"DEBUG dropped locally: host={trap['host_address']} oid={trap['trap_oid']}")
+        sys.exit(0)
 
     payload = json.dumps(trap).encode("utf-8")
     creds   = base64.b64encode(f"{ICINGA_USER}:{ICINGA_PASS}".encode()).decode()

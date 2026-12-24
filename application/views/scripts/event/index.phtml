@@ -161,6 +161,7 @@ $_limFilterQ = array_merge($this->filters, ['q' => $this->search]);
         <th><?= $this->translate('Trap Name / OID') ?></th>
         <th><?= $this->translate('Severity') ?></th>
         <th><?= $this->translate('Message') ?></th>
+        <th><?= $this->translate('Tags') ?></th>
         <th><?= $this->translate('Ack') ?></th>
         <?php if (!$this->inSearch): ?><th></th><?php endif ?>
       </tr>
@@ -205,6 +206,13 @@ $_limFilterQ = array_merge($this->filters, ['q' => $this->search]);
           </span>
         </td>
         <td class="trap-msg"><?= $this->escape(mb_strimwidth($trap['message'] ?? '', 0, 80, '…')) ?></td>
+        <td class="trap-tags">
+          <?php if (!empty($trap['tags'])): ?>
+          <?php foreach (array_filter(explode(',', $trap['tags'])) as $_tag): ?>
+          <span class="badge" style="background:#2a4a7f;font-size:.72em;vertical-align:middle;margin:1px 2px 1px 0"><?= $this->escape($_tag) ?></span>
+          <?php endforeach ?>
+          <?php endif ?>
+        </td>
         <td>
           <?php if ($trap['acknowledged']): ?>
             <span title="<?= $this->escape($trap['acknowledged_by'] . ' @ ' . $trap['acknowledged_at']) ?>">&#10003;</span>

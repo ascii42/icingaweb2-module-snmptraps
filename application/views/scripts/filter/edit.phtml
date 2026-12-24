@@ -42,7 +42,17 @@ $operators = [
   'lte'        => '<=',
   'gte'        => '>=',
 ];
-$conditions = ($rule !== null && !empty($rule['conditions'])) ? $rule['conditions'] : [['field'=>'','operator'=>'eq','value'=>'']];
+// Normalize to array-of-groups.
+// Legacy flat format [{field,operator,value},...] -> wrap in one group.
+// New grouped format [[{...}],[{...}]] -> use as-is.
+$rawConds = ($rule !== null && !empty($rule['conditions'])) ? (array)$rule['conditions'] : [];
+if (!empty($rawConds) && isset($rawConds[0]['field'])) {
+    $conditionGroups = [$rawConds];
+} elseif (!empty($rawConds)) {
+    $conditionGroups = $rawConds;
+} else {
+    $conditionGroups = [[['field'=>'','operator'=>'eq','value'=>'']]];
+}
 ?>
 
 <form method="post" action="<?= $formAction ?>" class="icinga-form icinga-controls">
@@ -143,34 +153,44 @@ $conditions = ($rule !== null && !empty($rule['conditions'])) ? $rule['condition
   </datalist>
   <?php endif ?>
 
-  <?php $matchMode = $rule['match_mode'] ?? 'all'; ?>
   <h3><?= $this->translate('Conditions') ?>
-    <span style="font-weight:normal;font-size:.85em;margin-left:.6em">
-      <select name="match_mode" style="font-size:1em">
-        <option value="all"  <?= $matchMode === 'all'  ? 'selected' : '' ?>><?= $this->translate('ALL must match (AND)') ?></option>
-        <option value="any"  <?= $matchMode === 'any'  ? 'selected' : '' ?>><?= $this->translate('ANY must match (OR)') ?></option>
-      </select>
-    </span>
+    <span class="cond-hint"><?= $this->translate('conditions within a group are AND-ed — groups are OR-ed') ?></span>
   </h3>
-  <div id="conditions-container">
-  <?php foreach ($conditions as $i => $cond): ?>
-    <div class="condition-row">
-      <select name="cond_field[]">
-        <?php foreach ($fields as $fval => $flabel): ?>
-        <option value="<?= $fval ?>" <?= ($cond['field'] === $fval) ? 'selected' : '' ?>><?= $flabel ?></option>
-        <?php endforeach ?>
-      </select>
-      <select name="cond_operator[]">
-        <?php foreach ($operators as $oval => $olabel): ?>
-        <option value="<?= $oval ?>" <?= ($cond['operator'] === $oval) ? 'selected' : '' ?>><?= $olabel ?></option>
-        <?php endforeach ?>
-      </select>
-      <input type="text" name="cond_value[]" value="<?= $this->escape($cond['value'] ?? '') ?>">
-      <button type="button" class="btn-link btn-remove remove-condition">✕</button>
+
+  <div id="condition-groups">
+  <?php foreach ($conditionGroups as $gIdx => $group): ?>
+    <?php if ($gIdx > 0): ?><div class="cond-group-or-sep">OR</div><?php endif ?>
+    <div class="condition-group" data-g-idx="<?= $gIdx ?>">
+      <div class="condition-rows">
+      <?php foreach ((array)$group as $cIdx => $cond): ?>
+        <?php if ($cIdx > 0): ?><div class="cond-and-sep">AND</div><?php endif ?>
+        <div class="condition-row">
+          <select name="cond_field[<?= $gIdx ?>][]">
+            <?php foreach ($fields as $fval => $flabel): ?>
+            <option value="<?= $fval ?>" <?= ($cond['field'] ?? '') === $fval ? 'selected' : '' ?>><?= $flabel ?></option>
+            <?php endforeach ?>
+          </select>
+          <select name="cond_operator[<?= $gIdx ?>][]">
+            <?php foreach ($operators as $oval => $olabel): ?>
+            <option value="<?= $oval ?>" <?= ($cond['operator'] ?? 'eq') === $oval ? 'selected' : '' ?>><?= $olabel ?></option>
+            <?php endforeach ?>
+          </select>
+          <input type="text" name="cond_value[<?= $gIdx ?>][]"
+                 value="<?= $this->escape($cond['value'] ?? '') ?>">
+          <button type="button" class="btn-link btn-remove remove-cond-btn">&#x2715;</button>
+        </div>
+      <?php endforeach ?>
+      </div>
+      <div class="condition-group-footer">
+        <button type="button" class="link-button add-cond-btn">+ <?= $this->translate('Add condition') ?></button>
+        <button type="button" class="link-button remove-group-btn"><?= $this->translate('Remove group') ?></button>
+      </div>
     </div>
   <?php endforeach ?>
   </div>
-  <button type="button" id="add-condition" class="link-button"><?= $this->translate('+ Add Condition') ?></button>
+  <button type="button" id="add-group" class="link-button" style="margin-top:8px">
+    + <?= $this->translate('Add group (OR)') ?>
+  </button>
 
   <div class="control-group form-controls">
     <div class="control-label-group"></div>
@@ -180,14 +200,16 @@ $conditions = ($rule !== null && !empty($rule['conditions'])) ? $rule['condition
 </form>
 
 <script>
-const fields = <?= json_encode(array_keys($fields)) ?>;
+(function() {
+const fieldKeys   = <?= json_encode(array_keys($fields)) ?>;
 const fieldLabels = <?= json_encode(array_values($fields)) ?>;
-const operators = <?= json_encode(array_keys($operators)) ?>;
-const operatorLabels = <?= json_encode(array_values($operators)) ?>;
+const opKeys      = <?= json_encode(array_keys($operators)) ?>;
+const opLabels    = <?= json_encode(array_values($operators)) ?>;
+var gCounter = <?= count($conditionGroups) ?>;
 
 function applyV3Datalist(row) {
-  var sel = row.querySelector('select[name="cond_field[]"]');
-  var inp = row.querySelector('input[name="cond_value[]"]');
+  var sel = row.querySelector('select[name^="cond_field"]');
+  var inp = row.querySelector('input[type="text"]');
   if (!sel || !inp) return;
   if (sel.value === 'community' || sel.value === 'snmpv3_user') {
     inp.setAttribute('list', 'v3-users-list');
@@ -196,30 +218,101 @@ function applyV3Datalist(row) {
   }
 }
 
-document.getElementById('add-condition').addEventListener('click', function() {
-  const container = document.getElementById('conditions-container');
-  const row = document.createElement('div');
-  row.className = 'condition-row';
+function selHtml(name, keys, labels, def) {
+  return '<select name="' + name + '">'
+    + keys.map(function(k, i) { return '<option value="' + k + '"' + (k === def ? ' selected' : '') + '>' + labels[i] + '</option>'; }).join('')
+    + '</select>';
+}
 
-  let fieldOpts = fields.map((f, i) => `<option value="${f}">${fieldLabels[i]}</option>`).join('');
-  let opOpts = operators.map((o, i) => `<option value="${o}">${operatorLabels[i]}</option>`).join('');
+function makeRow(gIdx) {
+  var d = document.createElement('div');
+  d.className = 'condition-row';
+  d.innerHTML = selHtml('cond_field[' + gIdx + '][]', fieldKeys, fieldLabels, '')
+    + selHtml('cond_operator[' + gIdx + '][]', opKeys, opLabels, 'eq')
+    + '<input type="text" name="cond_value[' + gIdx + '][]">'
+    + '<button type="button" class="btn-link btn-remove remove-cond-btn">&#x2715;</button>';
+  applyV3Datalist(d);
+  d.querySelector('select[name^="cond_field"]').addEventListener('change', function() { applyV3Datalist(d); });
+  return d;
+}
 
-  row.innerHTML = `
-    <select name="cond_field[]">${fieldOpts}</select>
-    <select name="cond_operator[]">${opOpts}</select>
-    <input type="text" name="cond_value[]" value="">
-    <button type="button" class="btn-link btn-remove remove-condition">✕</button>
-  `;
-  container.appendChild(row);
-  applyV3Datalist(row);
-  row.querySelector('select[name="cond_field[]"]').addEventListener('change', function() { applyV3Datalist(row); });
+function refreshAndSeps(groupEl) {
+  groupEl.querySelectorAll('.cond-and-sep').forEach(function(e) { e.remove(); });
+  var rows = groupEl.querySelectorAll('.condition-rows > .condition-row');
+  var container = groupEl.querySelector('.condition-rows');
+  rows.forEach(function(row, i) {
+    if (i > 0) {
+      var sep = document.createElement('div');
+      sep.className = 'cond-and-sep';
+      sep.textContent = 'AND';
+      container.insertBefore(sep, row);
+    }
+  });
+}
+
+function refreshOrSeps() {
+  document.querySelectorAll('.cond-group-or-sep').forEach(function(e) { e.remove(); });
+  var groups = document.querySelectorAll('#condition-groups > .condition-group');
+  groups.forEach(function(g, i) {
+    if (i > 0) {
+      var sep = document.createElement('div');
+      sep.className = 'cond-group-or-sep';
+      sep.textContent = 'OR';
+      g.parentNode.insertBefore(sep, g);
+    }
+  });
+}
+
+function makeGroup(gIdx) {
+  var g = document.createElement('div');
+  g.className = 'condition-group';
+  g.dataset.gIdx = gIdx;
+  var rows = document.createElement('div');
+  rows.className = 'condition-rows';
+  rows.appendChild(makeRow(gIdx));
+  var footer = document.createElement('div');
+  footer.className = 'condition-group-footer';
+  footer.innerHTML = '<button type="button" class="link-button add-cond-btn">+ <?= $this->translate('Add condition') ?></button>'
+    + ' <button type="button" class="link-button remove-group-btn"><?= $this->translate('Remove group') ?></button>';
+  g.appendChild(rows);
+  g.appendChild(footer);
+  return g;
+}
+
+document.getElementById('add-group').addEventListener('click', function() {
+  var gIdx = gCounter++;
+  document.getElementById('condition-groups').appendChild(makeGroup(gIdx));
+  refreshOrSeps();
 });
 
 document.addEventListener('click', function(e) {
-  if (e.target.classList.contains('remove-condition')) {
-    e.target.closest('.condition-row').remove();
+  if (e.target.classList.contains('add-cond-btn')) {
+    var group = e.target.closest('.condition-group');
+    group.querySelector('.condition-rows').appendChild(makeRow(group.dataset.gIdx));
+    refreshAndSeps(group);
+  }
+  if (e.target.classList.contains('remove-cond-btn')) {
+    var group = e.target.closest('.condition-group');
+    if (group.querySelectorAll('.condition-rows > .condition-row').length > 1) {
+      e.target.closest('.condition-row').remove();
+      refreshAndSeps(group);
+    }
+  }
+  if (e.target.classList.contains('remove-group-btn')) {
+    if (document.querySelectorAll('#condition-groups > .condition-group').length > 1) {
+      e.target.closest('.condition-group').remove();
+      refreshOrSeps();
+    }
   }
 });
+
+// Wire v3 datalist on existing rendered rows
+document.querySelectorAll('#condition-groups .condition-row').forEach(function(row) {
+  applyV3Datalist(row);
+  var sel = row.querySelector('select[name^="cond_field"]');
+  if (sel) sel.addEventListener('change', function() { applyV3Datalist(row); });
+});
+})();
 
 // All param controls write into the hidden action_param field
 const hiddenParam = document.getElementById('action-param-input');
@@ -269,11 +362,5 @@ document.getElementById('action-select').addEventListener('change', function() {
 });
 document.getElementById('action-select').dispatchEvent(new Event('change'));
 
-// Wire v3 datalist to existing community condition rows
-document.querySelectorAll('.condition-row').forEach(function(row) {
-  applyV3Datalist(row);
-  var sel = row.querySelector('select[name="cond_field[]"]');
-  if (sel) sel.addEventListener('change', function() { applyV3Datalist(row); });
-});
 </script>
 </div>

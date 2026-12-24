@@ -57,9 +57,12 @@
   <tbody>
   <?php foreach ($this->rules as $rule): ?>
     <?php
-      $conditions = is_string($rule['conditions'])
-        ? json_decode($rule['conditions'], true)
-        : $rule['conditions'];
+      $rawConds = is_string($rule['conditions'])
+        ? (json_decode($rule['conditions'], true) ?? [])
+        : (array)$rule['conditions'];
+      // Grouped format: array of arrays. Flat (legacy): array of objects with 'field' key.
+      $condGroups = (!empty($rawConds) && is_array($rawConds[0]) && !isset($rawConds[0]['field']))
+          ? $rawConds : [$rawConds];
     ?>
     <tr class="filter-rule <?= $rule['enabled'] ? '' : 'disabled' ?>">
       <td><?= (int)$rule['priority'] ?></td>
@@ -78,12 +81,20 @@
         <?php endif ?>
       </td>
       <td class="conditions-cell">
-        <?php foreach ((array)$conditions as $cond): ?>
-          <span class="condition">
-            <code><?= $this->escape($cond['field'] ?? '') ?></code>
-            <?= $this->escape($cond['operator'] ?? '') ?>
-            <em><?= $this->escape($cond['value'] ?? '') ?></em>
-          </span>
+        <?php foreach ($condGroups as $gi => $group): ?>
+          <?php if ($gi > 0): ?>
+            <span class="condition"><em style="color:var(--text-color-light,rgba(255,255,255,.65))">OR</em></span>
+          <?php endif ?>
+          <?php foreach ((array)$group as $ci => $cond): ?>
+            <?php if ($ci > 0): ?>
+              <span class="condition"><em style="color:var(--text-color-light,rgba(255,255,255,.65))">AND</em></span>
+            <?php endif ?>
+            <span class="condition">
+              <code><?= $this->escape($cond['field'] ?? '') ?></code>
+              <?= $this->escape($cond['operator'] ?? '') ?>
+              <em><?= $this->escape($cond['value'] ?? '') ?></em>
+            </span>
+          <?php endforeach ?>
         <?php endforeach ?>
       </td>
       <td><?= $rule['enabled']

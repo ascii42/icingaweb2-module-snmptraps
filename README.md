@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-blue.svg)](https://www.php.net/)
 [![Monitoring](https://img.shields.io/badge/Monitoring-Icinga%2FNagios-blue.svg)](https://icinga.com/)
-[![Version](https://img.shields.io/badge/version-0.10.2-orange.svg)](module.info)
+[![Version](https://img.shields.io/badge/version-0.11.0-orange.svg)](module.info)
 
 An IcingaWeb2 module for receiving, displaying, and managing SNMP traps. Includes a built-in PHP daemon — no dependency on `snmptrapd`. Traps are received, optionally filtered and enriched via MIB data, stored in MySQL/PostgreSQL, and exposed through a full web UI with acknowledgement workflow, role-based access control, and native Icinga check integration.
 
@@ -72,7 +72,15 @@ cp -r icingaweb2-module-snmptraps /usr/share/icingaweb2/modules/snmptraps
 icingacli module enable snmptraps
 ```
 
-### 2. Import schema
+### 2. Create dedicated service users
+
+```bash
+sudo icingacli snmptraps setup user --apply
+```
+
+This creates `icinga-snmptraps` and `icinga-snmptraps-redis` system users with their directories. See [Service Users](#service-users) for details.
+
+### 3. Import schema
 
 ```bash
 # MySQL / MariaDB
@@ -89,7 +97,7 @@ icingacli snmptraps setup db          # dry-run: show pending migrations
 icingacli snmptraps setup db --apply  # apply all pending migrations
 ```
 
-### 3. Configure the daemon
+### 4. Configure the daemon
 
 ```bash
 cp /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-daemon.conf.example \
@@ -99,7 +107,7 @@ $EDITOR /etc/icingaweb2/modules/snmptraps/daemon.conf
 
 See [Daemon Configuration](#daemon-configuration) for all options.
 
-### 4. Enable the systemd service
+### 5. Enable the systemd service
 
 ```bash
 cp /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-daemon-php.service \
@@ -108,19 +116,32 @@ systemctl daemon-reload
 systemctl enable --now snmptraps-daemon
 ```
 
-### 5. Configure the module in IcingaWeb2
+### 6. Configure the module in IcingaWeb2
 
 Open **Configuration -> Modules -> snmptraps** and set the database connection. The same database the daemon writes to must be configured here.
+
+## Service Users
+
+The recommended setup uses two dedicated system accounts:
+
+| User | Purpose | Home |
+|------|---------|------|
+| `icinga-snmptraps` | Daemon process user | `/var/lib/icinga-snmptraps` |
+| `icinga-snmptraps-redis` | Redis spool process user | `/var/lib/icinga-snmptraps-redis` |
+
+Both are created by `icingacli snmptraps setup user --apply`. The `icinga-snmptraps` user is added to the `icingaweb2` group (to read the module config from `/etc/icingaweb2/`) and `icinga-snmptraps-redis` is added to the `redis` group (to access `/etc/redis/`).
+
+The daemon service (`snmptraps-daemon-php.service`) runs as `icinga-snmptraps` with `AmbientCapabilities=CAP_NET_BIND_SERVICE` so it can bind UDP 162 without root.
 
 ## Daemon Configuration
 
 ```ini
 [daemon]
-listen_address        = 0.0.0.0     ; IP to bind (0.0.0.0 = all)
-listen_port           = 162         ; UDP port (162 requires root or CAP_NET_BIND_SERVICE)
-listen_ipv6           = 0           ; Also open an IPv6 socket
-user                  = icinga      ; Drop to this user/group after bind
-group                 = icinga
+listen_address        = 0.0.0.0        ; IP to bind (0.0.0.0 = all)
+listen_port           = 162            ; UDP port (162 requires root or CAP_NET_BIND_SERVICE)
+listen_ipv6           = 0              ; Also open an IPv6 socket
+user                  = icinga-snmptraps ; Drop to this user/group after bind
+group                 = icinga-snmptraps
 pid_file              = /var/run/snmptraps-daemon.pid
 log_file              = /var/log/icingaweb2/snmptraps-daemon.log
 log_level             = INFO        ; DEBUG | INFO | WARNING | ERROR | CRITICAL
@@ -166,11 +187,14 @@ For high-throughput environments, the daemon can spool received traps through Re
 ### Automated setup
 
 ```bash
-icingacli snmptraps setup redis           # dry-run: show current state
-icingacli snmptraps setup redis --apply   # write config, start service, update config.ini
+sudo icingacli snmptraps setup user --apply   # create icinga-snmptraps-redis user + dirs (if not done)
+sudo icingacli snmptraps setup redis          # dry-run: show current state
+sudo icingacli snmptraps setup redis --apply  # write config, start service, update config.ini
 ```
 
 Options: `--port PORT` (default 6381), `--password PASS`, `--config PATH`, `--log-file PATH`.
+
+The Redis instance runs as a dedicated `icinga-snmptraps-redis` user via `icinga-snmptraps-redis.service` on port 6381 (avoiding conflicts with default Redis 6379, IcingaDB Redis 6380, and Syslog Redis 6382). The config is written to `/etc/redis/icinga-snmptraps.conf`.
 
 ### Health check
 
@@ -359,7 +383,10 @@ The daemon auto-discovers the Icinga2 host object by querying `GET /v1/objects/h
 
 ### Option D: Icinga Notifications incidents
 
-Enable **Push to Icinga Notifications** on a monitor rule to have the daemon post incidents to the [icinga-notifications](https://github.com/Icinga/icinga-notifications) daemon. One incident per rule is maintained, keyed by the tag `{"snmptrap_rule_id": "N"}`. Severity follows the worst unacknowledged trap in the rule's window; the incident closes automatically when no matching traps remain.
+Enable **Push to Icinga Notifications** on a monitor rule. For each matching trap the daemon pushes **two events**:
+
+1. **Per-trap event** (immediate) — one event per trap with full filterable tags; use this in event rule filters to route by host, trap name, or severity.
+2. **Aggregate incident** — current state of the full lookback window; closes automatically when no matching traps remain.
 
 **Setup — Unix socket (recommended for local daemon):**
 
@@ -368,24 +395,50 @@ This is the same transport icingadb uses. The daemon identifies itself by OS use
 1. Add the daemon OS user to the `icinga-notifications` group:
 
    ```bash
-   sudo usermod -aG icinga-notifications icinga
-   sudo systemctl restart snmptraps-daemon
+   sudo icingacli snmptraps setup notifications --apply --restart
    ```
+
+   Or manually: `sudo usermod -aG icinga-notifications icinga-snmptraps && systemctl restart snmptraps-daemon`
 
 2. In Icinga Notifications Web (**Configuration -> Sources**), create a source:
-   - **Type**: `snmptraps`
-   - **Listener Username**: `icinga` (the OS user the daemon runs as)
-   - Leave the password empty.
+   - **Listener Username**: `icinga-snmptraps` (must match exactly)
+   - Leave the password empty (OS-user auth via socket).
 
-3. Set the Listener URL under **Configuration -> snmptraps -> Icinga Notifications**:
+3. Create an **Event Rule** in Icinga Notifications Web:
+   - Set **Source** to the source above.
+   - Filter by any of the tags below — all values are strings.
+   - Assign contacts / escalation channels.
 
-   ```
-   unix:///run/icinga-notifications/api.sock
-   ```
+4. Enable **Push to Icinga Notifications** on the desired monitor rules.
 
-4. Create an **Event Rule** in Icinga Notifications Web with Source Type `snmptraps` and assign contacts/channels.
+**Per-trap event tags** (available in event rule filters):
 
-5. Enable **Push to Icinga Notifications** on the desired monitor rules.
+| Tag | Example | Description |
+|-----|---------|-------------|
+| `snmptrap_rule_id` | `"3"` | Monitor rule DB id |
+| `host_address` | `"10.0.1.100"` | Source IP |
+| `host_name` | `"fw01.example.com"` | Resolved hostname |
+| `trap_name` | `"fgTrapVpnTunDown"` | Symbolic OID name |
+| `trap_oid` | `"1.3.6.1.4.1.12356..."` | Numeric OID |
+| `severity` | `"error"` | debug/info/notice/warning/error/critical/alert/emergency |
+| `community` | `"public"` | SNMPv1/v2c community string |
+| `snmp_version` | `"2"` | 1, 2, or 3 |
+
+**Example**: to notify on all critical VPN-down traps: `trap_name` contains `VpnTunDown` AND `severity` = `error`
+
+**Aggregate incident format** (keyed by `snmptrap_rule_id`, closes when window clears):
+
+```json
+{
+  "name":     "SNMP Traps — My Rule Name",
+  "tags":     { "snmptrap_rule_id": "3" },
+  "severity": "critical",
+  "summary":  "[CRITICAL] \"My Rule Name\": 2 critical trap(s) (last 2h, unacked)",
+  "incident": true
+}
+```
+
+Severity values: `ok` (auto-closes incident), `warning`, `error`, `critical`.
 
 **Setup — TCP (remote daemon or non-default setup):**
 
@@ -402,7 +455,7 @@ listener:
   address: "localhost:5680"
 ```
 
-**Incident tags** per rule are `{"snmptrap_rule_id": "N"}` where `N` is the rule's database ID, shown in the monitor rule editor. Use these in Icinga Notifications event rule filters to route per-rule alerts to different contacts.
+**Incident tags** per rule are `{"snmptrap_rule_id": "N"}` where `N` is the rule's database ID, shown in the monitor rule editor URL. Use these in Icinga Notifications event rule filters to route per-rule alerts to different contacts.
 
 ### Housekeeping via cron
 
@@ -576,8 +629,9 @@ icingaweb2-module-snmptraps/
 ├── daemon/
 │   ├── snmptraps-daemon.php              # SNMP trap receiver daemon
 │   ├── snmptraps-daemon.conf.example     # example daemon config
-│   ├── snmptraps-daemon-php.service      # systemd unit
+│   ├── snmptraps-daemon-php.service      # systemd unit (runs as icinga-snmptraps)
 │   ├── snmptraps-redis.conf.example      # Redis spool instance config
+│   ├── icinga-snmptraps-redis.service    # systemd unit for dedicated Redis spool instance
 │   ├── snmptrapd-forward.conf.example    # Option A: UDP forward (net-snmp)
 │   ├── snmptrapd-http.conf.example       # Option B: HTTP forward (net-snmp)
 │   ├── snmptrapd-http-handler.py         # Option B: Python HTTP ingest handler
@@ -614,9 +668,9 @@ icingaweb2-module-snmptraps/
 
 ## Security Considerations
 
-- **Daemon privilege drop**: The daemon binds UDP 162 (requires root or `CAP_NET_BIND_SERVICE`), then immediately drops to the configured `user`/`group`.
+- **Dedicated service users**: Run `icingacli snmptraps setup user --apply` to create `icinga-snmptraps` and `icinga-snmptraps-redis` system users. The daemon binds UDP 162 via `AmbientCapabilities=CAP_NET_BIND_SERVICE` and runs entirely as `icinga-snmptraps` — no root privilege retention.
 - **SNMPv3**: Use SNMPv3 with authentication and privacy where possible. SNMPv1/v2c community strings are transmitted in plaintext.
-- **Database credentials**: Store the database password in `/etc/icingaweb2/modules/snmptraps/daemon.conf` with mode `0640`, owned by the daemon user.
+- **Database credentials**: Store the database password in `/etc/icingaweb2/modules/snmptraps/daemon.conf` with mode `0640`, owned by `icinga-snmptraps`.
 - **Role separation**: Assign the `snmptraps/view` permission broadly; restrict `snmptraps/delete` and `snmptraps/manage-mibs` to operators.
 - **Host restrictions**: Use `snmptraps/filter/host` restrictions to limit what each role can see.
 - **HTTP ingest**: Satellite forwarders authenticate via IcingaWeb2 Basic auth. Assign the `snmptraps/ingest` permission to a dedicated machine account; never reuse the admin account.
@@ -627,7 +681,7 @@ icingaweb2-module-snmptraps/
 - Verify UDP 162 is reachable: `nc -zu 10.0.1.100 162`
 - Check the daemon log: `journalctl -u snmptraps-daemon -f`
 - Confirm the daemon is bound: `ss -ulnp | grep 162`
-- If running rootless, grant `CAP_NET_BIND_SERVICE`: `setcap cap_net_bind_service=+ep /usr/bin/php`
+- If the service unit is missing `AmbientCapabilities=CAP_NET_BIND_SERVICE`, the daemon cannot bind port 162 as `icinga-snmptraps`; ensure you are using the bundled `snmptraps-daemon-php.service`
 
 **OIDs not resolved to names:**
 - Upload the relevant MIB files via **MIB Management -> Upload MIB**
@@ -666,10 +720,10 @@ icingaweb2-module-snmptraps/
 
 **Icinga Notifications push failing (HTTP 0 / no incidents):**
 - Run `sudo journalctl -u icinga-notifications` and look for validation errors — an invalid source type or event rule with a broken Source Type field will crash the daemon
-- Confirm the `icinga` user is in the `icinga-notifications` group: `groups icinga`. If you just added it, restart the daemon to pick up the new membership
-- For Unix socket transport: verify socket permissions with `ls -la /run/icinga-notifications/api.sock` — the group must include `icinga`
+- Confirm `icinga-snmptraps` is in the `icinga-notifications` group: `groups icinga-snmptraps`. If you just added it, restart the daemon to pick up the new membership
+- For Unix socket transport: verify socket permissions with `ls -la /run/icinga-notifications/api.sock` — the group must include `icinga-snmptraps`
 - For TCP transport: confirm `address: "localhost:5680"` is uncommented in `/etc/icinga-notifications/config.yml`
-- The source in Icinga Notifications Web must have Type `snmptraps` and Listener Username matching the daemon's OS user (`icinga` for Unix socket) or the configured username for TCP
+- The source in Icinga Notifications Web must have Type `snmptraps` and Listener Username matching the daemon's OS user (`icinga-snmptraps` for Unix socket) or the configured username for TCP
 
 **Auto-merge not working as expected:**
 - Auto-merge matches by `host_address` + time window only; severity is intentionally ignored

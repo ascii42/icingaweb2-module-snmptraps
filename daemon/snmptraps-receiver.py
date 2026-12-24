@@ -8,6 +8,11 @@ any authentication or engineID checks.
 Listens on UDP 162 and forwards traps to the central IcingaWeb2
 snmptraps HTTP ingest API.
 
+If CONFIG_FILE exists (written by snmptrapd-beacon.py), filter rules
+from the central server are applied before forwarding. Traps matching
+a 'drop' rule are discarded locally; traps matching an 'accept' rule
+bypass subsequent rules. Version-based accept flags are also honoured.
+
 This replaces snmptrapd + snmptrapd-http-handler.py on the satellite.
 Run as root (port 162 is privileged) or grant CAP_NET_BIND_SERVICE.
 
@@ -31,9 +36,13 @@ TIMEOUT    = 10
 LOG_FILE   = "/var/log/snmptraps-receiver.log"
 DEBUG      = False
 
+# Config file written by snmptrapd-beacon.py. Set to empty string to disable
+# local pre-filtering (all traps forwarded unconditionally).
+CONFIG_FILE = "/var/lib/snmptraps/satellite-config.json"
+
 # ---------------------------------------------------------------------------
 
-import sys, os, socket, json, base64, ssl, datetime
+import sys, os, socket, json, re, base64, ssl, datetime
 import urllib.request, urllib.error
 
 
@@ -44,6 +53,95 @@ def log(msg: str) -> None:
             f.write(f"{ts} {msg}\n")
     except OSError:
         pass
+
+
+# ============================================================
+# Local config + pre-filtering (synced by snmptrapd-beacon.py)
+# ============================================================
+
+def load_config() -> dict:
+    if not CONFIG_FILE:
+        return {}
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _test_op(op: str, actual: str, expected: str) -> bool:
+    al, el = actual.lower(), expected.lower()
+    if op in ('eq', 'equals'):  return al == el
+    if op == 'ne':              return al != el
+    if op == 'contains':        return el in al
+    if op == 'startswith':      return al.startswith(el)
+    if op == 'endswith':        return al.endswith(el)
+    if op == 'regex':
+        try:
+            return bool(re.search(expected, actual, re.IGNORECASE))
+        except re.error:
+            return False
+    if op in ('lt', 'lte', 'gt', 'gte'):
+        try:
+            a, e = float(actual), float(expected)
+            if op == 'lt':  return a < e
+            if op == 'lte': return a <= e
+            if op == 'gt':  return a > e
+            if op == 'gte': return a >= e
+        except (ValueError, TypeError):
+            return False
+    return False
+
+
+def _matches_condition(trap: dict, cond: dict) -> bool:
+    field    = cond.get('field', '')
+    op       = cond.get('operator', 'eq')
+    expected = str(cond.get('value', ''))
+
+    if field == 'varbind_oid':
+        values = [str(vb.get('oid', '')) for vb in trap.get('varbinds', [])]
+    elif field == 'varbind_value':
+        values = [str(vb.get('value', '')) for vb in trap.get('varbinds', [])]
+    elif field == 'snmpv3_user':
+        values = [str(trap.get('community', ''))]
+    else:
+        values = [str(trap.get(field, ''))]
+
+    return any(_test_op(op, v, expected) for v in values)
+
+
+def _matches_rule(trap: dict, rule: dict) -> bool:
+    conditions = rule.get('conditions', [])
+    if not conditions:
+        return False
+    match_mode = rule.get('match_mode', 'all')
+    if match_mode == 'any':
+        return any(_matches_condition(trap, c) for c in conditions)
+    return all(_matches_condition(trap, c) for c in conditions)
+
+
+def should_forward(trap: dict, cfg: dict) -> bool:
+    """Return False if the trap should be dropped locally."""
+    if not cfg:
+        return True
+
+    version = trap.get('snmp_version', 2)
+    accept_key = {1: 'accept_v1', 2: 'accept_v2c', 3: 'accept_v3'}.get(version, 'accept_v2c')
+    if not cfg.get(accept_key, True):
+        return False
+
+    rules = sorted(cfg.get('filter_rules', []), key=lambda r: int(r.get('priority', 100)))
+    for rule in rules:
+        if not _matches_rule(trap, rule):
+            continue
+        action = rule.get('action', '')
+        if action == 'drop':
+            return False
+        if action == 'accept':
+            return True  # short-circuit: skip remaining rules
+
+    return True  # default: forward
 
 
 # ============================================================
@@ -318,11 +416,30 @@ def main():
 
     log(f'INFO listening on UDP {LISTEN_HOST}:{LISTEN_PORT}')
 
+    cfg = load_config()
+    cfg_mtime = 0
+    if CONFIG_FILE and os.path.exists(CONFIG_FILE):
+        try:
+            cfg_mtime = os.path.getmtime(CONFIG_FILE)
+        except OSError:
+            pass
+
     while True:
         try:
             data, (src_ip, _) = sock.recvfrom(65535)
         except OSError as e:
             log(f'ERROR recvfrom: {e}'); continue
+
+        # Reload config if beacon wrote a new version
+        if CONFIG_FILE:
+            try:
+                mt = os.path.getmtime(CONFIG_FILE)
+                if mt != cfg_mtime:
+                    cfg = load_config()
+                    cfg_mtime = mt
+                    log(f'INFO config reloaded ({len(cfg.get("filter_rules", []))} rules)')
+            except OSError:
+                pass
 
         if DEBUG:
             log(f'DEBUG {len(data)}B from {src_ip}: {data[:40].hex()}')
@@ -336,6 +453,11 @@ def main():
             log(f'DEBUG parsed: host={trap["host_address"]} '
                 f'oid={trap["trap_oid"]} community={repr(trap["community"])} '
                 f'varbinds={len(trap["varbinds"])}')
+
+        if not should_forward(trap, cfg):
+            if DEBUG:
+                log(f'DEBUG dropped locally: host={trap["host_address"]} oid={trap["trap_oid"]}')
+            continue
 
         forward(trap)
 

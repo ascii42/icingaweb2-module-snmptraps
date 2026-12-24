@@ -12,26 +12,21 @@ ExecStart=/usr/bin/php /usr/share/icingaweb2/modules/snmptraps/daemon/snmptraps-
 Restart=on-failure
 RestartSec=5
 
-; Run as root initially to bind port 162; daemon drops to user=icinga after bind
-User=root
-Group=root
-
-; Alternative: bind as non-root using capability (no privilege drop needed then):
-; User=icinga
-; Group=icinga
-; AmbientCapabilities=CAP_NET_BIND_SERVICE
+; Dedicated service user — created by: icingacli snmptraps setup user --apply
+; CAP_NET_BIND_SERVICE allows binding port 162 without running as root.
+User=icinga-snmptraps
+Group=icinga-snmptraps
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=snmptraps-daemon
 
-; Harden the service
-NoNewPrivileges=false
+; Filesystem hardening
+NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-; /var/spool is writable so file-based spool and Redis fallback work.
-; Add any custom spool directory here if changed from the default.
-ReadWritePaths=/var/run /var/log/icingaweb2 /var/spool
+ReadWritePaths=/var/log/icingaweb2 /var/spool/icingatrap /var/run
 PrivateTmp=true
 
 [Install]

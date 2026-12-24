@@ -9,11 +9,286 @@ use Icinga\Cli\Command;
  * Setup helpers for icingaweb2-module-snmptraps
  *
  * Usage:
- *   icingacli snmptraps setup db    [--apply]
- *   icingacli snmptraps setup redis [--apply] [--password PASS]
+ *   icingacli snmptraps setup user          [--apply]
+ *   icingacli snmptraps setup notifications [--apply] [--url URL]
+ *   icingacli snmptraps setup db            [--apply]
+ *   icingacli snmptraps setup redis         [--apply] [--password PASS]
  */
 class SetupCommand extends Command
 {
+    /**
+     * Create dedicated service users icinga-snmptraps and icinga-snmptraps-redis.
+     *
+     * USAGE
+     *
+     *   icingacli snmptraps setup user [OPTIONS]
+     *
+     * OPTIONS
+     *
+     *   --apply    Create users and directories (default: dry-run / status only)
+     */
+    public function userAction(): void
+    {
+        $apply = $this->params->get('apply') !== null;
+
+        if ($apply && posix_geteuid() !== 0) {
+            echo "ERROR: --apply requires root privileges (run with sudo)\n";
+            exit(3);
+        }
+
+        $this->_line('=', 60);
+        echo "  SNMP Traps - Service User Setup\n";
+        $this->_line('=', 60);
+        echo "\n";
+
+        // --- icinga-snmptraps (daemon user) ---
+        $this->_setupUser(
+            'icinga-snmptraps',
+            '/var/lib/icinga-snmptraps',
+            'IcingaWeb2 SNMP Trap Daemon service account',
+            $apply
+        );
+
+        // Add to icingaweb2 group so it can read /etc/icingaweb2/modules/snmptraps/ (drwxrws--- www-data icingaweb2)
+        $inIcingaWeb2Group = $this->_userInGroup('icinga-snmptraps', 'icingaweb2');
+        $this->_check('icinga-snmptraps in icingaweb2 group', $inIcingaWeb2Group, $inIcingaWeb2Group ? 'yes' : 'no');
+        if ($apply && !$inIcingaWeb2Group) {
+            passthru('usermod -aG icingaweb2 icinga-snmptraps 2>&1');
+            echo "    Added icinga-snmptraps to icingaweb2 group\n";
+        } elseif (!$apply && !$inIcingaWeb2Group) {
+            echo "    Would run: usermod -aG icingaweb2 icinga-snmptraps\n";
+        }
+
+        // Add to icinga-notifications group if the group exists (socket auth for push)
+        if ($this->_groupExists('icinga-notifications')) {
+            $inNotifGroup = $this->_userInGroup('icinga-snmptraps', 'icinga-notifications');
+            $this->_check('icinga-snmptraps in icinga-notifications group', $inNotifGroup, $inNotifGroup ? 'yes' : 'no');
+            if ($apply && !$inNotifGroup) {
+                passthru('usermod -aG icinga-notifications icinga-snmptraps 2>&1');
+                echo "    Added icinga-snmptraps to icinga-notifications group\n";
+            } elseif (!$apply && !$inNotifGroup) {
+                echo "    Would run: usermod -aG icinga-notifications icinga-snmptraps\n";
+            }
+        }
+
+        $dirs = [
+            '/var/log/icinga-snmptraps'   => ['icinga-snmptraps', 0750],
+            '/var/spool/icingatrap'        => ['icinga-snmptraps', 0750],
+            '/var/lib/icinga-snmptraps'   => ['icinga-snmptraps', 0750],
+        ];
+        foreach ($dirs as $dir => [$owner, $mode]) {
+            $exists = is_dir($dir);
+            $this->_check("Directory {$dir}", $exists, $exists ? 'exists' : 'missing');
+            if ($apply && !$exists) {
+                @mkdir($dir, $mode, true);
+                $uid = (int)trim((string)shell_exec("id -u {$owner} 2>/dev/null"));
+                $gid = (int)trim((string)shell_exec("id -g {$owner} 2>/dev/null"));
+                @chown($dir, $uid);
+                @chgrp($dir, $gid);
+                @chmod($dir, $mode);
+                echo "    Created: {$dir}\n";
+            } elseif (!$apply && !$exists) {
+                echo "    Would create: {$dir} (owner: {$owner})\n";
+            }
+        }
+
+        echo "\n";
+
+        // --- icinga-snmptraps-redis (Redis user) ---
+        $this->_setupUser(
+            'icinga-snmptraps-redis',
+            '/var/lib/icinga-snmptraps-redis',
+            'IcingaWeb2 SNMP Trap Redis service account',
+            $apply
+        );
+
+        $redisDirs = [
+            '/var/log/icinga-snmptraps-redis' => ['icinga-snmptraps-redis', 0750],
+            '/var/lib/icinga-snmptraps-redis' => ['icinga-snmptraps-redis', 0750],
+        ];
+        foreach ($redisDirs as $dir => [$owner, $mode]) {
+            $exists = is_dir($dir);
+            $this->_check("Directory {$dir}", $exists, $exists ? 'exists' : 'missing');
+            if ($apply && !$exists) {
+                @mkdir($dir, $mode, true);
+                $uid = (int)trim((string)shell_exec("id -u {$owner} 2>/dev/null"));
+                $gid = (int)trim((string)shell_exec("id -g {$owner} 2>/dev/null"));
+                @chown($dir, $uid);
+                @chgrp($dir, $gid);
+                @chmod($dir, $mode);
+                echo "    Created: {$dir}\n";
+            } elseif (!$apply && !$exists) {
+                echo "    Would create: {$dir} (owner: {$owner})\n";
+            }
+        }
+
+        echo "\n";
+        $this->_line('-', 60);
+        if ($apply) {
+            echo "  Users and directories set up.\n";
+            echo "  Next: icingacli snmptraps setup redis --apply\n";
+        } else {
+            echo "  Dry-run complete. Add --apply to make changes.\n";
+        }
+        $this->_line('-', 60);
+        echo "\n";
+    }
+
+    /**
+     * Configure Icinga Notifications integration for the SNMP trap daemon.
+     *
+     * USAGE
+     *
+     *   icingacli snmptraps setup notifications [OPTIONS]
+     *
+     * OPTIONS
+     *
+     *   --apply          Apply changes (add group, write config, restart daemon)
+     *   --url URL        Notifications URL (default: unix:///run/icinga-notifications/api.sock)
+     *   --username USER  Basic auth username (TCP transport only)
+     *   --password PASS  Basic auth password (TCP transport only)
+     *   --restart        Restart snmptraps-daemon after updating config
+     */
+    public function notificationsAction(): void
+    {
+        $apply    = $this->params->get('apply') !== null;
+        $url      = $this->params->get('url', 'unix:///run/icinga-notifications/api.sock');
+        $username = (string)$this->params->get('username', '');
+        $password = (string)$this->params->get('password', '');
+        $restart  = $this->params->get('restart') !== null;
+
+        $daemonUser    = 'icinga-snmptraps';
+        $notifGroup    = 'icinga-notifications';
+        $configIni     = '/etc/icingaweb2/modules/snmptraps/config.ini';
+        $daemonService = 'snmptraps-daemon';
+        $isUnix        = str_starts_with($url, 'unix://');
+        $socketPath    = $isUnix ? substr($url, 7) : '';
+
+        if ($apply && posix_geteuid() !== 0) {
+            echo "ERROR: --apply requires root privileges (run with sudo)\n";
+            exit(3);
+        }
+
+        $this->_line('=', 60);
+        echo "  SNMP Traps - Icinga Notifications Setup\n";
+        $this->_line('=', 60);
+        echo "\n";
+
+        // --- Step 1: icinga-notifications group ---
+        $groupExists = $this->_groupExists($notifGroup);
+        $this->_check("Group {$notifGroup}", $groupExists, $groupExists ? 'exists' : 'not found — is icinga-notifications installed?');
+        if (!$groupExists) {
+            echo "\n  Install icinga-notifications first:\n";
+            echo "    https://github.com/Icinga/icinga-notifications\n\n";
+            if (!$apply) {
+                echo "  Continuing dry-run...\n\n";
+            } else {
+                exit(3);
+            }
+        }
+
+        // --- Step 2: Daemon user in icinga-notifications group ---
+        $inGroup = $groupExists && $this->_userInGroup($daemonUser, $notifGroup);
+        $this->_check("{$daemonUser} in {$notifGroup} group", $inGroup, $inGroup ? 'yes' : 'no');
+        if ($apply && $groupExists && !$inGroup) {
+            passthru("usermod -aG {$notifGroup} {$daemonUser} 2>&1");
+            echo "    Added {$daemonUser} to {$notifGroup} group\n";
+            echo "    NOTE: Restart {$daemonService} to pick up new group membership\n";
+        } elseif (!$apply && !$inGroup) {
+            echo "    Would run: usermod -aG {$notifGroup} {$daemonUser}\n";
+        }
+
+        // --- Step 3: Socket / TCP reachability ---
+        if ($isUnix) {
+            $socketExists = file_exists($socketPath);
+            $this->_check("Socket {$socketPath}", $socketExists, $socketExists ? 'exists' : 'not found — is icinga-notifications running?');
+            if ($socketExists) {
+                $socketWritable = is_writable($socketPath);
+                $this->_check('Socket writable by daemon user', $socketWritable,
+                    $socketWritable ? 'yes' : 'no — ensure icinga-notifications group can write to socket');
+            }
+        } else {
+            $parts   = parse_url($url);
+            $host    = $parts['host'] ?? '127.0.0.1';
+            $port    = (int)($parts['port'] ?? 5680);
+            $sock    = @fsockopen($host, $port, $errno, $errstr, 2.0);
+            $connOk  = $sock !== false;
+            $this->_check("TCP {$host}:{$port} reachable", $connOk, $connOk ? 'OK' : "failed: {$errstr}");
+            if ($connOk) fclose($sock);
+        }
+
+        // --- Step 4: Write [notifications] section to config.ini ---
+        $configHasNotif = false;
+        if (file_exists($configIni)) {
+            $existing = @parse_ini_file($configIni, true) ?: [];
+            $configHasNotif = isset($existing['notifications']['url'])
+                && $existing['notifications']['url'] === $url;
+        }
+        $this->_check('config.ini [notifications] url', $configHasNotif, $configHasNotif ? $url : 'not configured');
+
+        if ($apply && !$configHasNotif) {
+            $ini = @parse_ini_file($configIni, true) ?: [];
+            $ini['notifications']['url'] = $url;
+            if (!$isUnix && $username !== '') {
+                $ini['notifications']['username']   = $username;
+                $ini['notifications']['password']   = $password;
+                $ini['notifications']['verify_ssl'] = '0';
+            }
+            $out = '';
+            foreach ($ini as $section => $values) {
+                $out .= "[{$section}]\n";
+                if (is_array($values)) {
+                    foreach ($values as $k => $v) {
+                        $out .= "{$k} = \"{$v}\"\n";
+                    }
+                }
+                $out .= "\n";
+            }
+            if (file_put_contents($configIni, $out) === false) {
+                echo "ERROR: Cannot write {$configIni}\n";
+                exit(3);
+            }
+            echo "    Written [notifications] url = {$url}\n";
+        } elseif (!$apply && !$configHasNotif) {
+            echo "    Would write: [notifications] url = {$url}\n";
+        }
+
+        // --- Step 5: Optionally restart daemon ---
+        if ($apply && $restart) {
+            echo "\n    Restarting {$daemonService}...\n";
+            passthru("systemctl restart {$daemonService} 2>&1");
+        } elseif (!$apply && $restart) {
+            echo "\n    Would restart: {$daemonService}\n";
+        }
+
+        // --- Instructions ---
+        echo "\n";
+        $this->_line('-', 60);
+        echo "  Next steps in Icinga Notifications Web:\n\n";
+        echo "  1. Configuration -> Sources -> Create\n";
+        if ($isUnix) {
+            echo "     Listener Username : {$daemonUser}\n";
+            echo "     (leave password empty — OS-user auth via socket)\n";
+        } else {
+            echo "     Transport  : TCP\n";
+            echo "     Username   : {$username}\n";
+        }
+        echo "\n";
+        echo "  2. Configuration -> Event Rules -> Create\n";
+        echo "     Source: the source above\n";
+        echo "     Tag filter (optional): snmptrap_rule_id = \"<rule DB id>\"\n";
+        echo "     -> assign contacts and escalation channels\n";
+        echo "\n";
+        echo "  3. In this module: Monitoring Rules -> Edit\n";
+        echo "     Enable \"Push to Icinga Notifications\"\n";
+        echo "\n";
+        echo "  Incidents are keyed by tag 'snmptrap_rule_id' (string, not int).\n";
+        echo "  Event name format: \"SNMP Traps — <rule name>\"\n";
+        echo "  Severity: ok (closes incident) | warning | error | critical\n";
+        $this->_line('-', 60);
+        echo "\n";
+    }
+
     /**
      * Configure and start a dedicated Redis instance for SNMP trap spooling.
      *
@@ -24,25 +299,26 @@ class SetupCommand extends Command
      * OPTIONS
      *
      *   --apply             Apply configuration changes (default: dry-run / status only)
-     *   --config PATH       Target redis.conf path (default: /etc/redis/redis.conf)
+     *   --config PATH       Target redis.conf path (default: /etc/redis/icinga-snmptraps.conf)
      *   --port PORT         Redis port (default: 6381)
      *   --password PASS     Set requirepass in redis.conf (default: no password)
      *   --no-daemon-update  Skip updating daemon.conf spool/redis settings
-     *   --log-file PATH     Redis log file path (default: /var/log/redis/snmptraps-redis.log)
+     *   --log-file PATH     Redis log file path (default: /var/log/icinga-snmptraps-redis/redis.log)
      */
     public function redisAction(): void
     {
         $apply         = $this->params->get('apply') !== null;
-        $redisConf     = $this->params->get('config',   '/etc/redis/redis.conf');
+        $redisConf     = $this->params->get('config',   '/etc/redis/icinga-snmptraps.conf');
         $redisPort     = (int)$this->params->get('port', 6381);
         $redisPass     = (string)$this->params->get('password', '');
         $updateDaemon  = $this->params->get('no-daemon-update') === null;
-        $redisLogFile  = $this->params->get('log-file', '/var/log/redis/snmptraps-redis.log');
-        // config.ini overrides daemon.conf for spool/redis sections - update config.ini
+        $redisLogFile  = $this->params->get('log-file', '/var/log/icinga-snmptraps-redis/redis.log');
+        $serviceFile   = '/etc/systemd/system/icinga-snmptraps-redis.service';
+        $serviceName   = 'icinga-snmptraps-redis';
         $moduleConfDir = '/etc/icingaweb2/modules/snmptraps';
         $modBase       = dirname(__DIR__, 2);
         $exampleConf   = $modBase . '/daemon/snmptraps-redis.conf.example';
-        $tmpfilesCfg   = '/etc/tmpfiles.d/redis-snmptraps.conf';
+        $exampleSvc    = $modBase . '/daemon/icinga-snmptraps-redis.service';
 
         if ($apply && posix_geteuid() !== 0) {
             echo "ERROR: --apply requires root privileges (run with sudo)\n";
@@ -69,9 +345,59 @@ class SetupCommand extends Command
         echo "    Version: {$redisVersion}\n";
         echo "\n";
 
-        // --- Step 2: Config file ---
-        $confExists   = file_exists($redisConf);
-        $confOk       = $confExists && $this->_confHasSnmptraps($redisConf, $redisPort);
+        // --- Step 2: User icinga-snmptraps-redis ---
+        $userExists = $this->_userExists('icinga-snmptraps-redis');
+        $this->_check('User icinga-snmptraps-redis', $userExists, $userExists ? 'exists' : 'missing');
+        if (!$userExists) {
+            if ($apply) {
+                passthru('useradd --system --no-create-home --shell /usr/sbin/nologin'
+                    . ' --home-dir /var/lib/icinga-snmptraps-redis'
+                    . ' --comment "IcingaWeb2 SNMP Trap Redis service account"'
+                    . ' icinga-snmptraps-redis 2>&1');
+                echo "    Created user icinga-snmptraps-redis\n";
+            } else {
+                echo "    Would create: system user icinga-snmptraps-redis\n";
+            }
+        }
+
+        // Add to redis group so it can traverse /etc/redis/ (drwxrws--- redis redis)
+        $inRedisGroup = $this->_userInGroup('icinga-snmptraps-redis', 'redis');
+        $this->_check('icinga-snmptraps-redis in redis group', $inRedisGroup, $inRedisGroup ? 'yes' : 'no');
+        if ($apply && !$inRedisGroup) {
+            passthru('usermod -aG redis icinga-snmptraps-redis 2>&1');
+            echo "    Added icinga-snmptraps-redis to redis group\n";
+        } elseif (!$apply && !$inRedisGroup) {
+            echo "    Would run: usermod -aG redis icinga-snmptraps-redis\n";
+        }
+
+        // --- Step 3: Directories ---
+        foreach (['/var/log/icinga-snmptraps-redis', '/var/lib/icinga-snmptraps-redis'] as $dir) {
+            $ok = is_dir($dir);
+            $this->_check("Directory {$dir}", $ok, $ok ? 'exists' : 'missing');
+            if ($apply && !$ok) {
+                @mkdir($dir, 0750, true);
+                $uid = (int)trim((string)shell_exec('id -u icinga-snmptraps-redis 2>/dev/null'));
+                $gid = (int)trim((string)shell_exec('id -g icinga-snmptraps-redis 2>/dev/null'));
+                @chown($dir, $uid);
+                @chgrp($dir, $gid);
+                echo "    Created: {$dir}\n";
+            } elseif (!$apply && !$ok) {
+                echo "    Would create: {$dir}\n";
+            }
+        }
+
+        // Log file
+        if ($apply && !file_exists($redisLogFile)) {
+            touch($redisLogFile);
+            $uid = (int)trim((string)shell_exec('id -u icinga-snmptraps-redis 2>/dev/null'));
+            $gid = (int)trim((string)shell_exec('id -g icinga-snmptraps-redis 2>/dev/null'));
+            @chown($redisLogFile, $uid);
+            @chgrp($redisLogFile, $gid);
+        }
+
+        // --- Step 4: Config file ---
+        $confExists = file_exists($redisConf);
+        $confOk     = $confExists && $this->_confHasSnmptraps($redisConf, $redisPort);
         $this->_check('Redis config present', $confOk, $redisConf);
 
         if ($apply && (!$confExists || !$confOk)) {
@@ -84,66 +410,60 @@ class SetupCommand extends Command
                 echo "ERROR: Cannot write {$redisConf}\n";
                 exit(3);
             }
+            // Make conf readable by icinga-snmptraps-redis (dir is drwxrws--- redis redis)
+            $uid = (int)trim((string)shell_exec('id -u icinga-snmptraps-redis 2>/dev/null'));
+            @chown($redisConf, $uid);
             echo "    Written: {$redisConf}\n";
         } elseif (!$apply && !$confOk) {
             echo "    Would write: {$redisConf} (port {$redisPort})\n";
         }
 
-        // --- Step 3: Log directory ---
-        $logDir   = dirname($redisLogFile);
-        $logDirOk = is_dir($logDir) && is_writable($logDir);
-        $this->_check('Log directory writable', $logDirOk, $logDir);
-
-        if ($apply && !$logDirOk) {
-            @mkdir($logDir, 0755, true);
-            $redisUid = (int)trim((string)shell_exec('id -u redis 2>/dev/null'));
-            $redisGid = (int)trim((string)shell_exec('id -g redis 2>/dev/null'));
-            @chown($logDir, $redisUid ?: 'redis');
-            @chgrp($logDir, $redisGid ?: 'redis');
-            if (!file_exists($redisLogFile)) {
-                touch($redisLogFile);
-                @chown($redisLogFile, $redisUid ?: 'redis');
-                @chgrp($redisLogFile, $redisGid ?: 'redis');
+        // --- Step 5: systemd service file ---
+        $svcOk = file_exists($serviceFile);
+        $this->_check("Service file {$serviceFile}", $svcOk, $svcOk ? 'exists' : 'missing');
+        if ($apply && !$svcOk) {
+            if (file_exists($exampleSvc)) {
+                copy($exampleSvc, $serviceFile);
+                echo "    Written: {$serviceFile}\n";
             } else {
-                @chown($redisLogFile, $redisUid ?: 'redis');
-                @chgrp($redisLogFile, $redisGid ?: 'redis');
+                echo "    WARNING: Example service not found at {$exampleSvc} — write manually\n";
             }
-            echo "    Created: {$logDir}\n";
-        } elseif (!$apply && !$logDirOk) {
-            echo "    Would create: {$logDir}\n";
+            shell_exec('systemctl daemon-reload 2>/dev/null');
+        } elseif (!$apply && !$svcOk) {
+            echo "    Would install: {$serviceFile}\n";
         }
 
-        // --- Step 4: tmpfiles.d (persist /run/redis across reboots) ---
-        $tmpfilesOk = file_exists($tmpfilesCfg);
-        $this->_check('tmpfiles.d entry for /run/redis', $tmpfilesOk, $tmpfilesCfg);
+        // --- Step 6: tmpfiles.d ---
+        $tmpfilesCfg = '/etc/tmpfiles.d/icinga-snmptraps-redis.conf';
+        $tmpfilesOk  = file_exists($tmpfilesCfg);
+        $this->_check('tmpfiles.d entry', $tmpfilesOk, $tmpfilesCfg);
         if ($apply && !$tmpfilesOk) {
-            file_put_contents($tmpfilesCfg, "d /run/redis 0755 redis redis -\n");
+            file_put_contents($tmpfilesCfg, "d /run/icinga-snmptraps-redis 0750 icinga-snmptraps-redis icinga-snmptraps-redis -\n");
             shell_exec('systemd-tmpfiles --create ' . escapeshellarg($tmpfilesCfg) . ' 2>/dev/null');
             echo "    Written: {$tmpfilesCfg}\n";
         } elseif (!$apply && !$tmpfilesOk) {
             echo "    Would write: {$tmpfilesCfg}\n";
         }
 
-        // --- Step 5: Service ---
-        $serviceActive = $this->_serviceActive('redis-server');
-        $this->_check('redis-server service active', $serviceActive, $serviceActive ? 'active' : 'inactive/failed');
-
+        // --- Step 7: Enable and start service ---
+        $serviceActive = $this->_serviceActive($serviceName);
+        $this->_check("Service {$serviceName} active", $serviceActive, $serviceActive ? 'active' : 'inactive/not started');
         if ($apply && !$serviceActive) {
-            echo "    Enabling and starting redis-server...\n";
-            passthru('systemctl enable redis-server 2>&1');
-            passthru('systemctl start redis-server 2>&1');
+            echo "    Enabling and starting {$serviceName}...\n";
+            passthru("systemctl enable {$serviceName} 2>&1");
+            passthru("systemctl start {$serviceName} 2>&1");
             sleep(2);
-            $serviceActive = $this->_serviceActive('redis-server');
+            $serviceActive = $this->_serviceActive($serviceName);
             if (!$serviceActive) {
-                echo "\nERROR: redis-server failed to start. Check: journalctl -u redis-server\n";
+                echo "\nERROR: {$serviceName} failed to start. Check: journalctl -u {$serviceName}\n";
                 exit(2);
             }
             echo "    Service started OK\n";
         } elseif (!$apply && !$serviceActive) {
-            echo "    Would run: systemctl enable --now redis-server\n";
+            echo "    Would run: systemctl enable --now {$serviceName}\n";
         }
 
-        // --- Step 6: Connection test ---
+        // --- Step 8: Connection test ---
         echo "\n--- Connection test ---\n\n";
         $sock = @fsockopen('127.0.0.1', $redisPort, $errno, $errstr, 2.0);
         $connOk = $sock !== false;
@@ -158,7 +478,7 @@ class SetupCommand extends Command
             fclose($sock);
         }
 
-        // --- Step 7: Update config.ini (web UI config overrides daemon.conf for spool/redis) ---
+        // --- Step 9: Update daemon.conf spool/redis sections ---
         $configIni = $moduleConfDir . '/config.ini';
         if ($apply && $updateDaemon) {
             echo "\n--- Updating config.ini ---\n\n";
@@ -378,7 +698,6 @@ class SetupCommand extends Command
                 "SELECT consrc FROM pg_constraint WHERE conname LIKE '%snmptrap_filter%action%' LIMIT 1"
             )->fetch(\PDO::FETCH_ASSOC);
             if (!$row) {
-                // Try pg_get_constraintdef path
                 $row2 = $pdo->query(
                     "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint"
                     . " WHERE conrelid = 'snmptrap_filter'::regclass AND contype = 'c'"
@@ -507,11 +826,47 @@ class SetupCommand extends Command
         }
     }
 
+    private function _setupUser(string $user, string $home, string $comment, bool $apply): void
+    {
+        $exists = $this->_userExists($user);
+        $this->_check("User {$user}", $exists, $exists ? 'exists' : 'missing');
+        if (!$exists) {
+            if ($apply) {
+                passthru('useradd --system --no-create-home --shell /usr/sbin/nologin'
+                    . ' --home-dir ' . escapeshellarg($home)
+                    . ' --comment ' . escapeshellarg($comment)
+                    . ' ' . escapeshellarg($user) . ' 2>&1');
+                echo "    Created user {$user}\n";
+            } else {
+                echo "    Would create: system user {$user}\n";
+            }
+        }
+    }
+
+    private function _userExists(string $user): bool
+    {
+        exec('id ' . escapeshellarg($user) . ' 2>/dev/null', $out, $rc);
+        return $rc === 0;
+    }
+
+    private function _groupExists(string $group): bool
+    {
+        exec('getent group ' . escapeshellarg($group) . ' 2>/dev/null', $out, $rc);
+        return $rc === 0;
+    }
+
+    private function _userInGroup(string $user, string $group): bool
+    {
+        exec('id -Gn ' . escapeshellarg($user) . ' 2>/dev/null', $out, $rc);
+        if ($rc !== 0) return false;
+        $groups = explode(' ', trim(implode(' ', $out)));
+        return in_array($group, $groups, true);
+    }
+
     private function _tableExists(\PDO $pdo, string $table, bool $isPg = false): bool
     {
         try {
             if ($isPg) {
-                // pg_tables is accessible regardless of table privileges (unlike information_schema.tables)
                 $stmt = $pdo->prepare("SELECT 1 FROM pg_tables WHERE tablename = ? LIMIT 1");
             } else {
                 $stmt = $pdo->prepare(
@@ -529,7 +884,6 @@ class SetupCommand extends Command
     {
         try {
             if ($isPg) {
-                // pg_attribute is accessible regardless of table privileges
                 $stmt = $pdo->prepare(
                     "SELECT 1 FROM pg_attribute a
                      JOIN pg_class c ON c.oid = a.attrelid
@@ -667,13 +1021,9 @@ class SetupCommand extends Command
     {
         $content = file_get_contents($examplePath);
 
-        // Replace port
         $content = preg_replace('/^port\s+\d+/m', "port {$port}", $content);
-
-        // Replace log file
         $content = preg_replace('/^logfile\s+.*/m', "logfile {$logFile}", $content);
 
-        // Set/uncomment requirepass
         if ($pass !== '') {
             $content = preg_replace('/^#\s*requirepass\s+.*/m', "requirepass {$pass}", $content);
         }
@@ -683,7 +1033,6 @@ class SetupCommand extends Command
 
     private function _updateModuleConfig(string $path, int $port, string $pass): void
     {
-        // Read existing config to preserve other sections and current redis values
         $ini = @parse_ini_file($path, true) ?: [];
 
         $ini['spool']['type']     = 'redis';
@@ -696,7 +1045,6 @@ class SetupCommand extends Command
         $ini['redis']['list_key'] = $ini['redis']['list_key'] ?? 'snmptraps:incoming';
         $ini['redis']['db']       = $ini['redis']['db']       ?? '0';
 
-        // Write in IcingaWeb2 config.ini format (values quoted)
         $out = '';
         foreach ($ini as $section => $values) {
             $out .= "[{$section}]\n";

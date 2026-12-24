@@ -38,6 +38,14 @@
       </span></td></tr>
   <tr><th><?= $this->translate('Message') ?></th>
       <td><?= nl2br($this->escape($this->trap['message'] ?? '—')) ?></td></tr>
+  <?php if (!empty($this->trap['tags'])): ?>
+  <tr><th><?= $this->translate('Tags') ?></th>
+      <td>
+        <?php foreach (array_filter(explode(',', $this->trap['tags'])) as $_tag): ?>
+        <span class="badge" style="background:#2a4a7f;font-size:.8em;margin-right:3px"><?= $this->escape($_tag) ?></span>
+        <?php endforeach ?>
+      </td></tr>
+  <?php endif ?>
   <tr><th><?= $this->translate('Acknowledged') ?></th>
       <td>
         <?php if ($this->trap['acknowledged']): ?>

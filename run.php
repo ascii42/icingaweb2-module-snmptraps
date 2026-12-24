@@ -5,3 +5,4 @@
 // via Module::register() -> ClassLoader::registerNamespace(). No manual setup needed.
 
 $this->provideHook('health', 'Health');
+$this->provideHook('Notifications/V2/SnmptrapsSource');

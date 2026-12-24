@@ -150,10 +150,42 @@ class ApiController extends Controller
 
             $this->upsertSatellite($pdo, $isPg, $satelliteId, $sourceIp, $version ?: null, false);
 
-            echo json_encode(['ok' => true]);
+            $satConfig = $this->buildSatelliteConfig($pdo, $cfg);
+
+            echo json_encode(['ok' => true, 'config' => $satConfig]);
         } catch (\Exception $e) {
             $this->apiError(500, $e->getMessage());
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Build config payload for satellite pre-filtering
+    // -------------------------------------------------------------------------
+    private function buildSatelliteConfig(\PDO $pdo, $cfg): array
+    {
+        $rows = $pdo->query(
+            "SELECT id, name, priority, action, action_param, match_mode, conditions
+               FROM snmptrap_filter
+              WHERE enabled = 1
+              ORDER BY priority ASC"
+        )->fetchAll(\PDO::FETCH_ASSOC);
+
+        $rules = [];
+        foreach ($rows as $row) {
+            $row['conditions'] = is_string($row['conditions'])
+                ? (json_decode($row['conditions'], true) ?? [])
+                : (array) $row['conditions'];
+            $rules[] = $row;
+        }
+
+        $payload = [
+            'accept_v1'    => $cfg->get('daemon', 'accept_v1',  '1') !== '0',
+            'accept_v2c'   => $cfg->get('daemon', 'accept_v2c', '1') !== '0',
+            'accept_v3'    => $cfg->get('daemon', 'accept_v3',  '1') !== '0',
+            'filter_rules' => $rules,
+        ];
+        $payload['hash'] = md5(json_encode($payload));
+        return $payload;
     }
 
     // -------------------------------------------------------------------------

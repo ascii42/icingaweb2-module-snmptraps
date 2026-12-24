@@ -411,28 +411,32 @@ class FilterController extends Controller
         }
         $post = $this->getRequest()->getPost();
 
-        // Rebuild conditions array from dynamic form rows
-        $conditions = [];
-        $fields    = $post['cond_field']    ?? [];
-        $operators = $post['cond_operator'] ?? [];
-        $values    = $post['cond_value']    ?? [];
-        foreach ($fields as $i => $field) {
-            if (!empty($field)) {
-                $conditions[] = [
-                    'field'    => $field,
-                    'operator' => $operators[$i] ?? 'eq',
-                    'value'    => $values[$i]    ?? '',
-                ];
+        // Build array-of-groups from POST: cond_field[gIdx][], cond_operator[gIdx][], cond_value[gIdx][]
+        $groups     = [];
+        $postFields = $post['cond_field']    ?? [];
+        $postOps    = $post['cond_operator'] ?? [];
+        $postValues = $post['cond_value']    ?? [];
+        foreach ($postFields as $gIdx => $gFields) {
+            $group = [];
+            foreach ((array)$gFields as $i => $field) {
+                if (!empty($field)) {
+                    $group[] = [
+                        'field'    => $field,
+                        'operator' => $postOps[$gIdx][$i]    ?? 'eq',
+                        'value'    => $postValues[$gIdx][$i] ?? '',
+                    ];
+                }
             }
+            if (!empty($group)) $groups[] = $group;
         }
 
-        if (empty($conditions)) {
+        if (empty($groups)) {
             $this->view->error = $this->translate('At least one condition is required.');
             return;
         }
 
-        $matchMode = in_array($post['match_mode'] ?? 'all', ['all', 'any'], true)
-            ? ($post['match_mode'] ?? 'all') : 'all';
+        // Derive match_mode for daemon backward compat: 1 group = all, multiple = any
+        $matchMode = count($groups) > 1 ? 'any' : 'all';
 
         $data = [
             'name'         => trim($post['name'] ?? ''),
@@ -442,7 +446,7 @@ class FilterController extends Controller
             'action'       => $post['action'] ?? 'drop',
             'action_param' => trim($post['action_param'] ?? '') ?: null,
             'match_mode'   => $matchMode,
-            'conditions'   => json_encode($conditions, JSON_UNESCAPED_UNICODE),
+            'conditions'   => json_encode($groups, JSON_UNESCAPED_UNICODE),
             'created_by'   => $this->Auth()->getUser()->getUsername(),
             'updated_by'   => $this->Auth()->getUser()->getUsername(),
         ];

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS `snmptrap` (
     `acknowledged`      TINYINT(1)      NOT NULL DEFAULT 0,
     `acknowledged_by`   VARCHAR(255)    DEFAULT NULL,
     `acknowledged_at`   DATETIME        DEFAULT NULL,
+    `delete_pending`    TINYINT(1)      NOT NULL DEFAULT 0 COMMENT '1 = soft-deleted, daemon will hard-delete',
     `fingerprint`       VARCHAR(40)     DEFAULT NULL COMMENT 'SHA1(host_address|trap_oid) for deduplication',
     `event_count`       INT UNSIGNED    NOT NULL DEFAULT 1 COMMENT 'Incremented on duplicate while unacknowledged',
     `last_seen_at`      DATETIME(3)     DEFAULT NULL COMMENT 'Most recent receive time (updated on duplicate)',
@@ -232,6 +233,17 @@ ALTER TABLE `snmptrap_oid_override`
   COMMENT 'Numeric OID or trap name: when this trap arrives, auto-acknowledge matching traps with that OID',
   ADD COLUMN IF NOT EXISTS `resolve_varbind` VARCHAR(255) DEFAULT NULL
   COMMENT 'Varbind OID or oid_name that must share the same value between the recovery and problem trap';
+
+-- -------------------------------------------------------------------------
+-- Tag table — tags attached to traps by filter rules (action=add_tag)
+-- -------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `snmptrap_tag` (
+    `trap_id` BIGINT UNSIGNED NOT NULL,
+    `tag`     VARCHAR(255)   NOT NULL,
+    PRIMARY KEY (`trap_id`, `tag`),
+    CONSTRAINT `fk_tag_trap`
+        FOREIGN KEY (`trap_id`) REFERENCES `snmptrap` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Migration: daemon-driven passive checks per monitor rule
 ALTER TABLE `snmptrap_monitor`

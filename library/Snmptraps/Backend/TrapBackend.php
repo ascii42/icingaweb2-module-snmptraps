@@ -86,6 +86,10 @@ class TrapBackend
      */
     public function selectTraps(array $filters = [], ?string $search = null): \Zend_Db_Select
     {
+        $tagsExpr = $this->isPgsql()
+            ? "(SELECT STRING_AGG(tag, ',' ORDER BY tag) FROM snmptrap_tag WHERE trap_id = t.id)"
+            : "(SELECT GROUP_CONCAT(tag ORDER BY tag SEPARATOR ',') FROM snmptrap_tag WHERE trap_id = t.id)";
+
         $select = $this->db->select()
             ->from(['t' => 'snmptrap'], [
                 'id', 'received_at', 'host_address', 'host_name',
@@ -96,9 +100,11 @@ class TrapBackend
                 'severity' => new \Zend_Db_Expr("COALESCE(NULLIF(oo.severity,''), t.severity)"),
                 'message', 'acknowledged', 'acknowledged_by',
                 'acknowledged_at', 'event_count', 'last_seen_at', 'satellite',
+                'tags' => new \Zend_Db_Expr($tagsExpr),
             ])
             ->joinLeft(['oo' => 'snmptrap_oid_override'], 't.trap_oid = oo.oid', [])
             ->joinLeft(['om' => 'snmptrap_oid_map'],      't.trap_oid = om.oid', [])
+            ->where('t.delete_pending = 0')
             ->order(new \Zend_Db_Expr('COALESCE(t.last_seen_at, t.received_at) DESC'));
 
         foreach ($filters as $col => $val) {
@@ -128,6 +134,10 @@ class TrapBackend
         );
         if (!$row) return null;
         $row = (array) $row;
+        $tags = $this->db->fetchCol(
+            $this->db->select()->from('snmptrap_tag', ['tag'])->where('trap_id = ?', $id)->order('tag')
+        );
+        $row['tags'] = $tags ? implode(',', $tags) : null;
         // Live-resolve name from current override/map tables so old traps benefit from new MIB uploads
         $liveResolved = $this->resolveOidName($row['trap_oid']);
         if ($liveResolved !== null) {
@@ -323,7 +333,12 @@ class TrapBackend
 
     public function deleteTrap(int $id): bool
     {
-        return (bool) $this->db->delete('snmptrap', $this->db->quoteInto('id = ?', $id));
+        return (bool) $this->db->update('snmptrap', [
+            'acknowledged'    => 1,
+            'acknowledged_by' => 'deleted',
+            'acknowledged_at' => date('Y-m-d H:i:s'),
+            'delete_pending'  => 1,
+        ], $this->db->quoteInto('id = ?', $id));
     }
 
     public function deleteTraps(array $ids): int
@@ -331,10 +346,12 @@ class TrapBackend
         if (empty($ids)) {
             return 0;
         }
-        return $this->db->delete(
-            'snmptrap',
-            $this->db->quoteInto('id IN (?)', $ids)
-        );
+        return $this->db->update('snmptrap', [
+            'acknowledged'    => 1,
+            'acknowledged_by' => 'deleted',
+            'acknowledged_at' => date('Y-m-d H:i:s'),
+            'delete_pending'  => 1,
+        ], $this->db->quoteInto('id IN (?)', $ids));
     }
 
     public function acknowledgeTraps(array $ids, string $username): int
@@ -454,7 +471,12 @@ class TrapBackend
                 . ' OR ' . $this->db->quoteInto('message LIKE ?', $like)
                 . ')';
         }
-        return $this->db->delete('snmptrap', $where ? implode(' AND ', $where) : '1 = 1');
+        return $this->db->update('snmptrap', [
+            'acknowledged'    => 1,
+            'acknowledged_by' => 'deleted',
+            'acknowledged_at' => date('Y-m-d H:i:s'),
+            'delete_pending'  => 1,
+        ], $where ? implode(' AND ', $where) : '1 = 1');
     }
 
     public function selectTrapChart(array $filters = [], ?string $search = null): array

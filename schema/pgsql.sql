@@ -185,6 +185,17 @@ ALTER TABLE snmptrap_oid_override
   ADD COLUMN IF NOT EXISTS resolves_oid    VARCHAR(255) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS resolve_varbind VARCHAR(255) DEFAULT NULL;
 
+-- -------------------------------------------------------------------------
+-- Tag table — tags attached to traps by filter rules (action=add_tag)
+-- -------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS snmptrap_tag (
+    trap_id BIGINT NOT NULL,
+    tag     VARCHAR(255) NOT NULL,
+    PRIMARY KEY (trap_id, tag),
+    CONSTRAINT fk_tag_trap
+        FOREIGN KEY (trap_id) REFERENCES snmptrap (id) ON DELETE CASCADE
+);
+
 -- Migration: daemon-driven passive checks per monitor rule
 ALTER TABLE snmptrap_monitor
   ADD COLUMN IF NOT EXISTS passive_enabled      SMALLINT      NOT NULL DEFAULT 0,

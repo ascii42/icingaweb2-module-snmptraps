@@ -1,0 +1,52 @@
+[Unit]
+Description=Redis spool for IcingaWeb2 SNMP Trap Daemon
+Documentation=https://github.com/ascii42/icingaweb2-module-snmptraps
+After=network.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/redis-server /etc/redis/icinga-snmptraps.conf --supervised systemd --daemonize no
+TimeoutStopSec=0
+Restart=always
+
+; Dedicated service user — created by: icingacli snmptraps setup user --apply
+User=icinga-snmptraps-redis
+Group=icinga-snmptraps-redis
+RuntimeDirectory=icinga-snmptraps-redis
+RuntimeDirectoryMode=0750
+
+UMask=007
+
+; Filesystem hardening
+CapabilityBoundingSet=
+LimitNOFILE=65535
+LockPersonality=true
+MemoryDenyWriteExecute=true
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+PrivateUsers=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+ProtectSystem=strict
+ReadWritePaths=/var/log/icinga-snmptraps-redis /var/lib/icinga-snmptraps-redis
+ReadWriteDirectories=-/etc/redis
+RemoveIPC=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~ @privileged @resources
+NoExecPaths=/
+ExecPaths=/usr/bin/redis-server /usr/lib /lib
+
+[Install]
+WantedBy=multi-user.target

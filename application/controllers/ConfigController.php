@@ -94,7 +94,7 @@ class ConfigController extends Controller
 
             if (!empty($post['daemon_start'])) {
                 $out = []; $rc = 0;
-                exec('/usr/bin/sudo /bin/systemctl start snmptraps-daemon 2>&1', $out, $rc);
+                exec('/usr/bin/sudo -n /bin/systemctl start snmptraps-daemon 2>&1', $out, $rc);
                 Notification::{$rc === 0 ? 'success' : 'error'}(
                     $rc === 0 ? $this->translate('Daemon started.')
                               : $this->translate('Start failed: ') . implode(' ', $out)
@@ -103,7 +103,7 @@ class ConfigController extends Controller
 
             } elseif (!empty($post['daemon_stop'])) {
                 $out = []; $rc = 0;
-                exec('/usr/bin/sudo /bin/systemctl stop snmptraps-daemon 2>&1', $out, $rc);
+                exec('/usr/bin/sudo -n /bin/systemctl stop snmptraps-daemon 2>&1', $out, $rc);
                 Notification::{$rc === 0 ? 'success' : 'error'}(
                     $rc === 0 ? $this->translate('Daemon stopped.')
                               : $this->translate('Stop failed: ') . implode(' ', $out)
@@ -112,7 +112,7 @@ class ConfigController extends Controller
 
             } elseif (!empty($post['daemon_restart'])) {
                 $out = []; $rc = 0;
-                exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
+                exec('/usr/bin/sudo -n /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
                 Notification::{$rc === 0 ? 'success' : 'error'}(
                     $rc === 0 ? $this->translate('Daemon restarted.')
                               : $this->translate('Restart failed: ') . implode(' ', $out)
@@ -207,11 +207,11 @@ class ConfigController extends Controller
                 }
 
                 $wantAutostart = !empty($post['autostart']);
-                exec('/usr/bin/sudo /bin/systemctl ' . ($wantAutostart ? 'enable' : 'disable')
+                exec('/usr/bin/sudo -n /bin/systemctl ' . ($wantAutostart ? 'enable' : 'disable')
                      . ' snmptraps-daemon 2>&1');
 
                 if (!empty($post['save_restart'])) {
-                    exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
+                    exec('/usr/bin/sudo -n /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
                     if ($rc === 0) {
                         Notification::success($this->translate('Daemon configuration saved and daemon restarted.') . $spoolNote);
                     } else {
@@ -383,11 +383,11 @@ class ConfigController extends Controller
 
     private function tryRestartDaemon(): string
     {
-        exec('/usr/bin/sudo /bin/systemctl is-active snmptraps-daemon 2>/dev/null', $lines, $rc);
+        exec('/usr/bin/sudo -n /bin/systemctl is-active snmptraps-daemon 2>/dev/null', $lines, $rc);
         if ($rc !== 0) {
             return '';
         }
-        exec('/usr/bin/sudo /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
+        exec('/usr/bin/sudo -n /bin/systemctl restart snmptraps-daemon 2>&1', $out, $rc);
         return $rc === 0
             ? ' ' . $this->translate('Daemon restarted automatically.')
             : ' ' . $this->translate('Daemon restart failed: ') . implode(' ', $out);
